@@ -282,16 +282,6 @@ def build(bld):
 				install_path = bld.env.BINDIR,
 			)
 
-		if bld.env.STEAMAUDIO_INCLUDE:
-			bld.program(
-				source = [bld.path.find_node('client/sound/sa_binaural.c'),
-					bld.srcnode.find_node('utils/phase2a_hrtf_test.c')],
-				target = 'phase2a_hrtf_test',
-				includes = ['client/sound', bld.env.STEAMAUDIO_INCLUDE],
-				defines = ['XASH_STEAMAUDIO=1'],
-				install_path = None,
-			)
-
 		# the execution stucks on macOS, disable for now
 		if bld.env.TESTS and Utils.unversioned_sys_platform() != 'darwin':
 			fs_tg = bld.get_tgen_by_name('filesystem_stdio')
@@ -386,6 +376,16 @@ def build(bld):
 			rpath = bld.env.DEFAULT_RPATH,
 			linkflags = linkflags,
 		)
+
+		if bld.env.STEAMAUDIO_INCLUDE:
+			bld.program(
+				source = [bld.path.find_node('client/sound/sa_binaural.c'),
+					bld.path.parent.find_node('utils/phase2a_hrtf_test.c')],
+				target = 'phase2a_hrtf_test',
+				includes = ['client/sound', bld.env.STEAMAUDIO_INCLUDE],
+				defines = ['XASH_STEAMAUDIO=1'],
+				install_path = None,
+			)
 
 		# the execution stucks on macOS, disable for now
 		if bld.env.TESTS and Utils.unversioned_sys_platform() != 'darwin':

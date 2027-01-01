@@ -47,7 +47,10 @@ jobs:
         run: |
           set -euo pipefail
           test_exe="$(find build -iname phase2a_hrtf_test.exe -print -quit)"
-          test -n "$test_exe"
+          if [ -z "$test_exe" ]; then
+            echo "::error::Native HRTF smoke-test executable was not built"
+            exit 1
+          fi
           cp -v steamaudio/lib/windows-x86/phonon.dll "$(dirname "$test_exe")/phonon.dll"
           "$test_exe" "$(cygpath -w "$PWD/steamaudio/lib/windows-x86/phonon.dll")"
       - name: Stage engine-only binaries and verify architecture
@@ -63,6 +66,7 @@ jobs:
           cp Documentation/phase2a-hrtf.md hrtf-artifact/README.md
           test -f hrtf-artifact/xash3d.exe
           test -f hrtf-artifact/xash.dll
+          python -c 'from pathlib import Path; assert b"phonon.dll could not be loaded" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without native Steam Audio support"'
           git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
