@@ -1,13 +1,13 @@
-name: Phase 2A - Windows x86 native HRTF
+name: Phase 2B - Windows x86 direct occlusion
 on:
   push:
     branches:
-      - phase2a-hrtf
+      - phase2b-occlusion
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  native-hrtf:
+  direct-occlusion:
     runs-on: windows-2022
     timeout-minutes: 30
     env:
@@ -53,6 +53,16 @@ jobs:
           fi
           cp -v steamaudio/lib/windows-x86/phonon.dll "$(dirname "$test_exe")/phonon.dll"
           "$test_exe" "$(cygpath -w "$PWD/steamaudio/lib/windows-x86/phonon.dll")"
+      - name: Run native x86 direct-occlusion smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_exe="$(find build -iname phase2b_occlusion_test.exe -print -quit)"
+          if [ -z "$test_exe" ]; then
+            echo "::error::Native direct-occlusion smoke-test executable was not built"
+            exit 1
+          fi
+          "$test_exe"
       - name: Stage engine-only binaries and verify architecture
         shell: bash
         run: |
@@ -63,10 +73,12 @@ jobs:
           cp -v steamaudio/lib/windows-x86/phonon.dll hrtf-artifact/
           cp Documentation/steamaudio-LICENSE.md hrtf-artifact/
           cp steamaudio/THIRDPARTY.md hrtf-artifact/steamaudio-THIRDPARTY.md
-          cp Documentation/phase2a-hrtf.md hrtf-artifact/README.md
+          cp Documentation/phase2b-occlusion.md hrtf-artifact/README.md
+          cp Documentation/phase2a-hrtf.md hrtf-artifact/PHASE2A.md
           test -f hrtf-artifact/xash3d.exe
           test -f hrtf-artifact/xash.dll
           python -c 'from pathlib import Path; assert b"phonon.dll could not be loaded" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without native Steam Audio support"'
+          python -c 'from pathlib import Path; assert b"s_hrtf_occlusion" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without the occlusion cvar"'
           git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
@@ -81,10 +93,10 @@ jobs:
                   assert machine == 0x014c, (file.name, hex(machine))
                   print(file.name, "x86", hashlib.sha256(raw).hexdigest())
           PY
-      - name: Upload unsigned native HRTF engine
+      - name: Upload unsigned direct-occlusion engine
         uses: actions/upload-artifact@v7
         with:
-          name: xash3d-phase2a-win32-hrtf
+          name: xash3d-phase2b-win32-occlusion
           path: hrtf-artifact/
           if-no-files-found: error
           retention-days: 7

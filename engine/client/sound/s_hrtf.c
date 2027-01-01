@@ -1,11 +1,14 @@
 /* Experimental opt-in direct-path binaural mixer adapter.
- * GPL-3.0-or-later. No geometry, reflections, diffraction or delay yet. */
+ * GPL-3.0-or-later. Direct 3-band occlusion; no reflections, diffraction or delay yet. */
 #include "common.h"
 #include "sound.h"
 #include "client.h"
 #include "sa_binaural.h"
+#include "sa_occlusion.h"
+#include "pm_local.h"
 
 static CVAR_DEFINE_AUTO(s_hrtf, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental Steam Audio binaural direct sound (headphones)");
+static CVAR_DEFINE_AUTO(s_hrtf_occlusion, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental geometry-dependent direct sound occlusion");
 
 typedef struct
 {
@@ -13,16 +16,24 @@ typedef struct
     qboolean seen;
     int tail_blocks;
     float direction[3];
+    sa_occ_filter_t occlusion;
+    qboolean occ_valid;
+    double last_probe;
+    float visibility;
 } hrtf_voice_t;
 
 static hrtf_voice_t voices[MAX_CHANNELS];
 static qboolean attempted, ready, active;
 static unsigned int rendered_blocks;
+static unsigned int occ_traces, occ_probes;
+static int occ_cursor, occ_ignore_ent;
+static qboolean occ_geometry;
 static float mono[SA_FRAME], left[SA_FRAME], right[SA_FRAME];
 
 void S_HRTF_Register(void)
 {
     Cvar_RegisterVariable(&s_hrtf);
+    Cvar_RegisterVariable(&s_hrtf_occlusion);
 }
 
 static void S_HRTF_ResetVoice(int i)
@@ -36,6 +47,7 @@ void S_HRTF_Clear(void)
 {
     for(int i=0; i<MAX_CHANNELS; ++i)
         S_HRTF_ResetVoice(i);
+    occ_cursor = 0;
 }
 
 void S_HRTF_ResetChannel(const channel_t *ch)
@@ -62,6 +74,102 @@ void S_HRTF_FreeChannel(const channel_t *ch)
         S_HRTF_ResetVoice(i);
 }
 
+/* Reuse prediction's point-hull brush trace, including transformed doors
+ * and moving BSP geometry. Ignore actors, custom callbacks, triggers and
+ * the emitter's own brush (a moving door must not muffle itself).
+ * Called sequentially, before the DMA painting lock; no change to game state. */
+static int S_HRTF_OccIgnore(physent_t *pe)
+{
+    if(!pe->model || pe->model->type != mod_brush || pe->solid != SOLID_BSP)
+        return 1;
+    return occ_ignore_ent > 0 && pe->info == occ_ignore_ent;
+}
+
+static int S_HRTF_OccClearRay(const float from[3], const float to[3], void *user)
+{
+    playermove_t *pmove = user;
+    vec3_t a, b;
+    pmtrace_t tr;
+    VectorCopy(from, a);
+    VectorCopy(to, b);
+    tr = PM_PlayerTraceExt(pmove, a, b, PM_STUDIO_IGNORE|PM_CUSTOM_IGNORE,
+        pmove->numphysent, pmove->physents, -1, S_HRTF_OccIgnore);
+    occ_traces++;
+    return !tr.startsolid && !tr.allsolid && tr.fraction >= 1.0f;
+}
+
+static void S_HRTF_OccUpdate(void)
+{
+    const double now = host.realtime;
+    playermove_t *pmove = clgame.pmove;
+    int n = bound(0, snd.total_channels, MAX_CHANNELS);
+    int budget = 12;
+    int start, last, old_hull;
+
+    occ_geometry = active && s_hrtf_occlusion.value > 0.0f &&
+        CL_IsInGame() && !cl.paused && cls.key_dest != key_menu && !cl.background &&
+        cl.worldmodel && pmove && pmove->numphysent > 0 &&
+        pmove->physents[0].model == cl.worldmodel;
+
+    if(!occ_geometry)
+    {
+        /* Disabling or losing a valid scene restores the original sound
+         * smoothly. No ray queries and no leakage of stale wall state. */
+        for(int i=0; i<MAX_CHANNELS; ++i)
+        {
+            hrtf_voice_t *v = &voices[i];
+            if(v->occ_valid)
+            {
+                v->occ_valid = false;
+                v->visibility = 1.0f;
+                SA_OCC_SetVisibility(&v->occlusion, 1.0f, !v->live && !v->tail_blocks);
+            }
+        }
+        return;
+    }
+    if(n <= 0) return;
+    start = occ_cursor % n;
+    last = start;
+    old_hull = pmove->usehull;
+    pmove->usehull = 2; /* point hull, not player dimensions */
+
+    /* First probe new sources (one-shots should start already occluded),
+     * then refresh old sources roughly every 50 ms. Round-robin, bounded
+     * 12 bundles/60 point traces per update. Cached results survive
+     * arbitrary 256-sample mixer blocks. */
+    for(int pass=0; pass<2 && budget>0; ++pass)
+    {
+        for(int j=0; j<n && budget>0; ++j)
+        {
+            int i = (start+j) % n;
+            channel_t *ch = &snd.channels[i];
+            hrtf_voice_t *v = &voices[i];
+            float dir[3], visibility;
+            int gain;
+            if((pass == 0 && v->occ_valid) || (pass == 1 && !v->occ_valid))
+                continue;
+            if(v->occ_valid && now >= v->last_probe && now - v->last_probe < 0.05)
+                continue;
+            if(!ch->sfx || !ch->sfx->cache || (ch->leftvol<8 && ch->rightvol<8) ||
+               !S_HRTF_Direction(i, ch, ch->sfx->cache, dir, &gain))
+                continue;
+            occ_ignore_ent = ch->entnum;
+            visibility = SA_OCC_Visibility(snd.origin, ch->origin, 6.0f,
+                S_HRTF_OccClearRay, pmove);
+            SA_OCC_SetVisibility(&v->occlusion, visibility, !v->live && !v->tail_blocks);
+            v->visibility = visibility;
+            v->occ_valid = true;
+            v->last_probe = now;
+            occ_probes++;
+            last = (i+1) % n;
+            budget--;
+        }
+    }
+    pmove->usehull = old_hull;
+    occ_ignore_ent = 0;
+    occ_cursor = last;
+}
+
 void S_HRTF_Update(void)
 {
     /* Called outside the DMA painting lock. No SDK allocation in the mixer. */
@@ -73,6 +181,7 @@ void S_HRTF_Update(void)
     {
         if(active) S_HRTF_Clear();
         active = false;
+        occ_geometry = false;
         attempted = false; /* toggling off/on retries a missing DLL */
         return;
     }
@@ -86,6 +195,7 @@ void S_HRTF_Update(void)
             Con_Printf("HRTF: %s; using legacy mixer\n", SA_Error());
     }
     active = ready;
+    S_HRTF_OccUpdate();
 }
 
 qboolean S_HRTF_Active(void)
@@ -97,6 +207,16 @@ void S_HRTF_Info(void)
 {
     Con_Printf("HRTF: %s, %u source blocks rendered\n",
         active ? "active" : (s_hrtf.value > 0.0f ? SA_Error() : "off"), rendered_blocks);
+    int tracked = 0, blocked = 0;
+    for(int i=0; i<MAX_CHANNELS; ++i)
+    {
+        if(!voices[i].occ_valid || !snd.channels[i].sfx) continue;
+        tracked++;
+        if(voices[i].visibility < 0.999f) blocked++;
+    }
+    Con_Printf("Occlusion: %s; %d tracked, %d obstructed; %u probes, %u traces\n",
+        occ_geometry ? "active" : (s_hrtf_occlusion.value > 0.0f ? "waiting for HRTF/world" : "off"),
+        tracked, blocked, occ_probes, occ_traces);
 }
 
 void S_HRTF_Shutdown(void)
@@ -104,7 +224,8 @@ void S_HRTF_Shutdown(void)
     S_HRTF_Clear();
     SA_Close();
     attempted = ready = active = false;
-    rendered_blocks = 0;
+    rendered_blocks = occ_probes = occ_traces = 0;
+    occ_geometry = false;
 }
 
 static void S_HRTF_Add(portable_samplepair_t *dst)
@@ -121,7 +242,6 @@ static void S_HRTF_Add(portable_samplepair_t *dst)
 
 void S_HRTF_BeginBlock(portable_samplepair_t *dst)
 {
-    memset(mono, 0, sizeof(mono));
     for(int i=0; i<MAX_CHANNELS; ++i)
     {
         hrtf_voice_t *v = &voices[i];
@@ -130,6 +250,8 @@ void S_HRTF_BeginBlock(portable_samplepair_t *dst)
         {
             /* SDK 4.8.1 standalone verification found GetTail could return
              * zero for a late-frame impulse; zero-input Apply drains it. */
+            memset(mono, 0, sizeof(mono));
+            SA_OCC_Apply(&v->occlusion, mono, SA_FRAME);
             SA_Apply(i, v->direction, mono, left, right);
             S_HRTF_Add(dst);
             if(!--v->tail_blocks) SA_Reset(i);
@@ -175,6 +297,7 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     if(!v->live) SA_Reset(i);
     for(int n=0; n<SA_FRAME; ++n)
         mono[n] = dry[n].left / 32768.0f;
+    SA_OCC_Apply(&v->occlusion, mono, SA_FRAME);
     SA_Apply(i, dir, mono, left, right);
     S_HRTF_Add(dst);
     VectorCopy(dir, v->direction);
