@@ -1,0 +1,12 @@
+# Phase 2A — native direct HRTF experiment (Windows x86)
+
+Experimental Xash3D engine binaries; no game content. Keep a separate copy of a compatible Xash3D installation with legally obtained content. The archive is not a standalone game. Extract the engine binaries (including the bundled x86 Steam Audio phonon.dll) into that separate installation, replacing only the corresponding engine files; leave original game files alone. Unsigned development build.
+
+The default remains the legacy mixer. In the engine console, run `s_hrtf 1` and `s_info`. HRTF should report active and a growing source-block count while listening to world-positioned mono sounds in gameplay. `s_hrtf 0` returns to legacy panning. Use headphones, disable any OS/headphone surround virtualization, and keep the same master volume. First compare a stationary source while turning, then move past it, then listen to a short effect. Note any crackle, source reversal, excessive gain, stutter, or performance change. Keep the first test short; no need to manually tune settings.
+
+Scope: direct binaural processing on eligible attenuated mono point sources only. Default HRTF, RMS normalization, bilinear interpolation, no elevation adjustment. Original source sampling, pitch, looping and distance attenuation retained. No-attenuation, listener-attached, local/menu, stereo, VOX sentence, raw streams, and ambient bed remain legacy. Original room DSP remains, including its existing reverb; no new room simulation, occlusion, reflections, diffraction or absolute delay. Cvar off, missing/incompatible SDK, or custom sound interface falls back to the legacy mixer. The 256-sample processing block bounds alignment loss to under 6 ms with the default mixahead. Natural ends drain a bounded zero-input tail; explicit stops/reuse reset state. No per-source allocation inside painting.
+
+Native bridge smoke test uses generated impulses and sine waves only. It checks the real SDK at 44.1 kHz, 320 allocated states, directionality, voice isolation, late-frame impulse tails, reset, continuous rotation, missing library fallback, and reopening. The same test runs in Windows CI. It does not demonstrate subjective externalisation, complete engine behaviour, or performance in complex scenes.
+
+Steam Audio 4.8.1 by Valve Corporation, Apache-2.0: https://github.com/ValveSoftware/steam-audio/tree/v4.8.1
+See the included Steam Audio license and third-party notices. SDK ZIP verified against SHA-256 of the supplied release. Xash3D source is available in this branch, GPL-3.0-or-later.

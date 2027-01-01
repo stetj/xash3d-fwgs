@@ -61,6 +61,9 @@ def options(opt):
 	grp.add_option('--ffmpeg-dir', action = 'store', dest = 'FFMPEG_DIR', default = None,
 		help = 'ffmpeg installation prefix, use instead of pkg-config [default: %(default)s]')
 
+	grp.add_option('--steamaudio-sdk', action='store', dest='STEAMAUDIO_SDK', default=None,
+		help='optional Steam Audio 4.8.1 SDK root (Windows experimental binaural mixer)')
+
 	opt.load('sdl2')
 
 def find_sdl(conf):
@@ -105,6 +108,15 @@ def configure(conf):
 		conf.define('XASH_LLVM_LIBFUZZER', 1)
 		conf.env.append_unique('CFLAGS', '-fsanitize=fuzzer-no-link')
 		conf.env.append_unique('LINKFLAGS', '-fsanitize=fuzzer-no-link')
+
+	if conf.options.STEAMAUDIO_SDK:
+		if not conf.env.CLIENT or conf.env.DEST_OS != 'win32':
+			conf.fatal('--steamaudio-sdk currently supports Windows client builds only')
+		sdk = os.path.abspath(conf.options.STEAMAUDIO_SDK)
+		for header in ['phonon.h', 'phonon_version.h']:
+			if not os.path.isfile(os.path.join(sdk, 'include', header)):
+				conf.fatal('Steam Audio SDK is missing ' + header)
+		conf.env.STEAMAUDIO_INCLUDE = os.path.join(sdk, 'include')
 
 	# Client-only dependencies
 	if conf.env.CLIENT:
@@ -270,6 +282,16 @@ def build(bld):
 				install_path = bld.env.BINDIR,
 			)
 
+		if bld.env.STEAMAUDIO_INCLUDE:
+			bld.program(
+				source = [bld.path.find_node('client/sound/sa_binaural.c'),
+					bld.srcnode.find_node('utils/phase2a_hrtf_test.c')],
+				target = 'phase2a_hrtf_test',
+				includes = ['client/sound', bld.env.STEAMAUDIO_INCLUDE],
+				defines = ['XASH_STEAMAUDIO=1'],
+				install_path = None,
+			)
+
 		# the execution stucks on macOS, disable for now
 		if bld.env.TESTS and Utils.unversioned_sys_platform() != 'darwin':
 			fs_tg = bld.get_tgen_by_name('filesystem_stdio')
@@ -289,6 +311,9 @@ def build(bld):
 
 	if bld.env.CLIENT:
 		defines = []
+		if bld.env.STEAMAUDIO_INCLUDE:
+			includes += [bld.env.STEAMAUDIO_INCLUDE]
+			defines += ['XASH_STEAMAUDIO=1']
 		if bld.env.XASH_SDL:
 			libs += ['SDL%d' % bld.env.XASH_SDL]
 			source += bld.path.ant_glob(['platform/sdl%d/*.c' % bld.env.XASH_SDL])

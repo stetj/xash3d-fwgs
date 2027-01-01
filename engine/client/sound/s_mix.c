@@ -16,6 +16,7 @@ GNU General Public License for more details.
 #include "common.h"
 #include "sound.h"
 #include "client.h"
+#include "sa_binaural.h"
 
 static portable_samplepair_t roombuffer[(PAINTBUFFER_SIZE+1)], paintbuffer[(PAINTBUFFER_SIZE+1)];
 
@@ -194,14 +195,15 @@ static int S_AdjustNumSamples( channel_t *chan, int num_samples, double rate, do
 	return num_samples;
 }
 
-static int S_MixChannelToBuffer( portable_samplepair_t *pbuf, channel_t *chan, int num_samples, int out_rate, double pitch, int offset, int timecompress )
+static int S_MixChannelToBuffer( portable_samplepair_t *pbuf, channel_t *chan, int num_samples, int out_rate, double pitch, int offset, int timecompress, const int *gain_override )
 {
 	const int initial_offset = offset;
-	const int pvol[2] =
+	const int legacy_vol[2] =
 	{
 		bound( 0, chan->leftvol, 255 ),
 		bound( 0, chan->rightvol, 255 ),
 	};
+	const int *pvol = gain_override ? gain_override : legacy_vol;
 	double rate = pitch * chan->sfx->cache->rate / (double)out_rate;
 
 	// timecompress at 100% is skipping the entire sfx, so mark as finished and exit
@@ -288,7 +290,7 @@ static int VOX_MixChannelToBuffer( portable_samplepair_t *pbuf, channel_t *chan,
 
 	while( num_samples > 0 && !FBitSet( chan->flags, FL_CHAN_SENTENCE_FINISHED ))
 	{
-		int	outputCount = S_MixChannelToBuffer( pbuf, chan, num_samples, out_rate, pitch, offset, chan->words[chan->word_index].timecompress );
+		int	outputCount = S_MixChannelToBuffer( pbuf, chan, num_samples, out_rate, pitch, offset, chan->words[chan->word_index].timecompress, NULL );
 
 		offset += outputCount;
 		num_samples -= outputCount;
@@ -319,9 +321,14 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 	const float pitch_mult = ( sys_timescale.value + 1 ) / 2;
 
 	int num_mixed_channels = 0;
+	const qboolean hrtf = S_HRTF_Active() && num_samples == SA_FRAME && ingame && !cl.paused && cls.key_dest != key_menu && !cl.background;
+	static portable_samplepair_t hrtf_dry[SA_FRAME];
 
 	if( num_samples <= 0 )
 		return num_mixed_channels;
+
+	if( hrtf ) S_HRTF_BeginBlock( dst );
+	else if( S_HRTF_Active() ) S_HRTF_Clear();
 
 	if( cl.background && cls.key_dest == key_console )
 		return num_mixed_channels; // no sounds in console with background map
@@ -404,12 +411,24 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 		}
 		else
 		{
-			S_MixChannelToBuffer( dst, ch, num_samples, out_rate, pitch, 0, 0 );
+			float dir[3];
+			int gain;
+			if( hrtf && S_HRTF_Direction( i, ch, sc, dir, &gain ))
+			{
+				const int vols[2] = { gain, gain };
+				memset( hrtf_dry, 0, sizeof( hrtf_dry ));
+				S_MixChannelToBuffer( hrtf_dry, ch, num_samples, out_rate, pitch, 0, 0, vols );
+				S_HRTF_Render( i, dst, hrtf_dry, dir );
+			}
+			else
+				S_MixChannelToBuffer( dst, ch, num_samples, out_rate, pitch, 0, 0, NULL );
 
 			if( FBitSet( ch->flags, FL_CHAN_FINISHED ))
 				S_FreeChannel( ch );
 		}
 	}
+
+	if( hrtf ) S_HRTF_EndBlock();
 
 	return num_mixed_channels;
 }
@@ -488,8 +507,8 @@ static void S_MixBufferWithGain( portable_samplepair_t *dst, const portable_samp
 	{
 		for( size_t i = 0; i < count; i++ )
 		{
-			dst[i].left += ( src[i].left * gain ) >> 8;
-			dst[i].right += ( src[i].right * gain ) >> 8;
+			dst[i].left += (int)(((int64_t)src[i].left * gain) >> 8);
+			dst[i].right += (int)(((int64_t)src[i].right * gain) >> 8);
 		}
 	}
 }
@@ -550,6 +569,14 @@ void S_PaintChannels( int endtime )
 	{
 		// if paintbuffer is smaller than DMA buffer
 		int end = endtime;
+		if( S_HRTF_Active() )
+		{
+			// Native effect requires full frames. Leave <256 samples for the
+			// next update; no resampling or variable propagation delay.
+			if( end - snd.paintedtime < SA_FRAME )
+				break;
+			end = snd.paintedtime + SA_FRAME;
+		}
 		if( end - snd.paintedtime > PAINTBUFFER_SIZE )
 			end = snd.paintedtime + PAINTBUFFER_SIZE;
 

@@ -74,6 +74,20 @@ void S_FreeChannel( channel_t *ch );
 void S_ClearBuffers( int num_samples );
 void S_PaintChannels( int endtime );
 
+// s_hrtf.c: optional direct-path binaural mixer
+void S_HRTF_Register(void);
+void S_HRTF_Update(void);
+qboolean S_HRTF_Active(void);
+void S_HRTF_Info(void);
+void S_HRTF_Shutdown(void);
+void S_HRTF_Clear(void);
+void S_HRTF_ResetChannel(const channel_t *ch);
+void S_HRTF_FreeChannel(const channel_t *ch);
+void S_HRTF_BeginBlock(portable_samplepair_t *dst);
+void S_HRTF_EndBlock(void);
+qboolean S_HRTF_Direction(int i, const channel_t *ch, const wavdata_t *sc, float dir[3], int *gain);
+void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_t *dry, const float dir[3]);
+
 // s_load.c
 static inline qboolean S_TestSoundChar( const char *pch, char c )
 {

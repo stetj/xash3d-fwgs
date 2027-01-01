@@ -1,13 +1,13 @@
-name: Phase 2A - Windows x86 baseline
+name: Phase 2A - Windows x86 native HRTF
 on:
   push:
     branches:
-      - phase2a-baseline
+      - phase2a-hrtf
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  baseline:
+  native-hrtf:
     runs-on: windows-2022
     timeout-minutes: 30
     env:
@@ -28,26 +28,45 @@ jobs:
           mv "SDL2-$SDL_VERSION" SDL2_VC
           curl --fail --location --retry 3 "https://github.com/Chuyu-Team/YY-Thunks/releases/download/$YY_THUNKS_VERSION/YY-Thunks-Objs.zip" -o yy-thunks.zip
           7z e yy-thunks.zip "objs/x86/YY_Thunks_for_WinXP.obj" -o"3rdparty/yy-thunks" -y
+      - name: Download and verify Steam Audio 4.8.1 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 "https://github.com/ValveSoftware/steam-audio/releases/download/v4.8.1/steamaudio_4.8.1.zip" -o steamaudio.zip
+          echo "4a0aa5ec1176f38f0b0993a37c2259d9e86f27e22d5e24f83ec4c3cb9a1d5449  steamaudio.zip" | sha256sum -c -
+          7z x steamaudio.zip "steamaudio/include/*" "steamaudio/lib/windows-x86/phonon.dll" "steamaudio/THIRDPARTY.md"
       - name: Configure, build and install
         shell: bash
         run: |
           set -euo pipefail
-          ./waf.bat configure -s SDL2_VC -T release --enable-tests --enable-msvcdeps
+          ./waf.bat configure -s SDL2_VC -T release --enable-tests --enable-msvcdeps --steamaudio-sdk=steamaudio
           ./waf.bat build
           ./waf.bat install --destdir=.
+      - name: Run native x86 HRTF smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_exe="$(find build -iname phase2a_hrtf_test.exe -print -quit)"
+          test -n "$test_exe"
+          cp -v steamaudio/lib/windows-x86/phonon.dll "$(dirname "$test_exe")/phonon.dll"
+          "$test_exe" "$(cygpath -w "$PWD/steamaudio/lib/windows-x86/phonon.dll")"
       - name: Stage engine-only binaries and verify architecture
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p baseline-artifact
-          cp -v ./*.dll ./*.exe baseline-artifact/
-          cp -v SDL2_VC/lib/x86/SDL2.dll baseline-artifact/
-          test -f baseline-artifact/xash3d.exe
-          test -f baseline-artifact/xash.dll
-          git rev-parse HEAD > baseline-artifact/build-commit.txt
+          mkdir -p hrtf-artifact
+          cp -v ./*.dll ./*.exe hrtf-artifact/
+          cp -v SDL2_VC/lib/x86/SDL2.dll hrtf-artifact/
+          cp -v steamaudio/lib/windows-x86/phonon.dll hrtf-artifact/
+          cp Documentation/steamaudio-LICENSE.md hrtf-artifact/
+          cp steamaudio/THIRDPARTY.md hrtf-artifact/steamaudio-THIRDPARTY.md
+          cp Documentation/phase2a-hrtf.md hrtf-artifact/README.md
+          test -f hrtf-artifact/xash3d.exe
+          test -f hrtf-artifact/xash.dll
+          git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
-          p = pathlib.Path("baseline-artifact")
+          p = pathlib.Path("hrtf-artifact")
           for file in sorted(p.iterdir()):
               if file.suffix.lower() in (".exe", ".dll"):
                   raw = file.read_bytes()
@@ -58,10 +77,10 @@ jobs:
                   assert machine == 0x014c, (file.name, hex(machine))
                   print(file.name, "x86", hashlib.sha256(raw).hexdigest())
           PY
-      - name: Upload unsigned baseline binaries
+      - name: Upload unsigned native HRTF engine
         uses: actions/upload-artifact@v7
         with:
-          name: xash3d-phase2a-win32-baseline
-          path: baseline-artifact/
+          name: xash3d-phase2a-win32-hrtf
+          path: hrtf-artifact/
           if-no-files-found: error
           retention-days: 7

@@ -188,6 +188,7 @@ S_FreeChannel
 */
 void S_FreeChannel( channel_t *ch )
 {
+	S_HRTF_FreeChannel( ch );
 	S_NotifyChannelUpdate( ch - snd.channels, NULL, -1 );
 
 	// free the currently loaded word's audio cache before nuking the channel
@@ -411,6 +412,7 @@ channel_t *SND_PickDynamicChannel( int entnum, int channel, sfx_t *sfx, qboolean
 		S_FreeChannel( &( snd.channels[first_to_die] ));
 	}
 
+	S_HRTF_ResetChannel( &snd.channels[first_to_die] );
 	return &snd.channels[first_to_die];
 }
 
@@ -457,6 +459,7 @@ channel_t *SND_PickStaticChannel( const vec3_t pos, sfx_t *sfx )
 		ch = &snd.channels[snd.total_channels];
 		snd.total_channels++;
 	}
+	S_HRTF_ResetChannel( ch );
 	return ch;
 }
 
@@ -1487,6 +1490,7 @@ void S_StopAllSounds( qboolean ambient )
 		S_FreeChannel( &snd.channels[i] );
 	}
 
+	S_HRTF_Clear();
 	SX_ClearState();
 
 	// clear all the channels
@@ -1544,6 +1548,8 @@ static void S_UpdateChannels( void )
 {
 	uint	endtime;
 	int	samps;
+
+	S_HRTF_Update();
 
 	SNDDMA_BeginPainting();
 
@@ -1910,6 +1916,7 @@ void S_SoundInfo_f( void )
 	Con_Printf( "%5d bytes/sec\n", SOUND_DMA_SPEED );
 	Con_Printf( "%5d total_channels\n", snd.total_channels );
 
+	S_HRTF_Info();
 	S_PrintBackgroundTrackState ();
 }
 
@@ -1985,6 +1992,7 @@ S_Init
 */
 qboolean S_Init( void )
 {
+	S_HRTF_Register();
 	Cvar_RegisterVariable( &s_volume );
 	Cvar_RegisterVariable( &s_musicvolume );
 	Cvar_RegisterVariable( &s_musicfadetime );
@@ -2070,6 +2078,7 @@ void S_Shutdown( void )
 		clgame.soundFuncs.pfnS_Shutdown();
 
 	S_StopAllSounds (false);
+	S_HRTF_Shutdown();
 	S_FreeRawChannels ();
 	S_FreeSounds ();
 	VOX_Shutdown ();
