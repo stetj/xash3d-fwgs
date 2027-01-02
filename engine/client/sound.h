@@ -79,6 +79,9 @@ void S_HRTF_Register(void);
 void S_HRTF_Update(void);
 qboolean S_HRTF_Active(void);
 void S_HRTF_Info(void);
+void S_HRTF_InfoSource(const channel_t *ch);
+qboolean S_Diag_IsSource(const channel_t *ch);
+qboolean S_Diag_Only(void);
 void S_HRTF_Shutdown(void);
 void S_HRTF_Clear(void);
 void S_HRTF_ResetChannel(const channel_t *ch);
@@ -112,6 +115,7 @@ void SX_Init( void );
 void SX_Free( void );
 void SX_RoomFX( portable_samplepair_t *paint, int num_samples );
 void SX_ClearState( void );
+void SX_DiagResetTail(void);
 
 qboolean S_Init( void );
 qboolean S_InitSoundAPI( void );

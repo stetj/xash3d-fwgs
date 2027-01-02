@@ -219,6 +219,20 @@ void S_HRTF_Info(void)
         tracked, blocked, occ_probes, occ_traces);
 }
 
+void S_HRTF_InfoSource(const channel_t *ch)
+{
+    const int i = ch - snd.channels;
+    if(i < 0 || i >= MAX_CHANNELS) return;
+    const hrtf_voice_t *v = &voices[i];
+    Con_Printf("  HRTF: %s\n", active && v->live ? "rendering" : "not rendering");
+    if(v->occ_valid && occ_geometry)
+        Con_Printf("  Direct path %.0f%% clear; gain L/M/H %.3f/%.3f/%.3f (target %.3f/%.3f/%.3f)\n",
+            100.0f*v->visibility, v->occlusion.gain[0], v->occlusion.gain[1], v->occlusion.gain[2],
+            v->occlusion.target[0], v->occlusion.target[1], v->occlusion.target[2]);
+    else
+        Con_Printf("  No current occlusion probe (off, out of range or waiting for geometry).\n");
+}
+
 void S_HRTF_Shutdown(void)
 {
     S_HRTF_Clear();
@@ -253,7 +267,7 @@ void S_HRTF_BeginBlock(portable_samplepair_t *dst)
             memset(mono, 0, sizeof(mono));
             SA_OCC_Apply(&v->occlusion, mono, SA_FRAME);
             SA_Apply(i, v->direction, mono, left, right);
-            S_HRTF_Add(dst);
+            if(!S_Diag_Only()) S_HRTF_Add(dst);
             if(!--v->tail_blocks) SA_Reset(i);
         }
         else if(v->tail_blocks)

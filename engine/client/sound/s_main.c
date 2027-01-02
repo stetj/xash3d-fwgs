@@ -19,6 +19,7 @@ GNU General Public License for more details.
 #include "con_nprint.h"
 #include "pm_local.h"
 #include "platform/platform.h"
+#include "sa_diag_signal.h"
 
 // structure used for fading in and out client sound volume.
 struct
@@ -43,6 +44,25 @@ snd_globals_t snd =
 	.raw_channels     = (rawchan_t*[MAX_RAW_CHANNELS]){ 0 },
 	.max_raw_channels = MAX_RAW_CHANNELS,
 };
+
+/* Diagnostic sample lives outside the registered game sound cache. It is
+ * never referenced by game sound handles or serialized into a saved game. */
+static sfx_t diag_sfx;
+static channel_t *diag_channel;
+static qboolean diag_isolate;
+static sa_diag_mode_t diag_mode = SA_DIAG_NOISE;
+static float diag_volume = 0.5f;
+static float diag_range = 1500.0f;
+
+qboolean S_Diag_IsSource(const channel_t *ch)
+{
+    return ch && ch->sfx == &diag_sfx;
+}
+
+qboolean S_Diag_Only(void)
+{
+    return diag_isolate && S_Diag_IsSource(diag_channel);
+}
 
 static CVAR_DEFINE( s_volume, "volume", "0.7", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "sound volume" );
 CVAR_DEFINE( s_musicvolume, "MP3Volume", "1.0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "background music volume" );
@@ -188,8 +208,17 @@ S_FreeChannel
 */
 void S_FreeChannel( channel_t *ch )
 {
-	S_HRTF_FreeChannel( ch );
-	S_NotifyChannelUpdate( ch - snd.channels, NULL, -1 );
+	if( S_Diag_IsSource( ch ))
+	{
+		S_HRTF_ResetChannel( ch );
+		diag_channel = NULL;
+		diag_isolate = false;
+	}
+	else
+	{
+		S_HRTF_FreeChannel( ch );
+		S_NotifyChannelUpdate( ch - snd.channels, NULL, -1 );
+	}
 
 	// free the currently loaded word's audio cache before nuking the channel
 	if( ch->words )
@@ -609,6 +638,189 @@ static void SND_Spatialize( channel_t *ch )
 	VOX_SetChanVol( ch );
 }
 
+/* A local developer-only sound using the real static-channel mixer. */
+static void S_Diag_Stop(void)
+{
+    const qboolean was_isolated = S_Diag_Only();
+    if(S_Diag_IsSource(diag_channel))
+        S_FreeChannel(diag_channel);
+    diag_channel = NULL;
+    diag_isolate = false;
+    if(was_isolated) SX_DiagResetTail();
+}
+
+static void S_Diag_Generate(void)
+{
+    if(!diag_sfx.cache)
+    {
+        const size_t size = SA_DIAG_SAMPLES * sizeof(int16_t);
+        wavdata_t *sc = Mem_Calloc(sndpool, sizeof(*sc) + size);
+        Q_strncpy(diag_sfx.name, "*acoustic_diag", sizeof(diag_sfx.name));
+        sc->size = size;
+        sc->width = 2;
+        sc->channels = 1;
+        sc->rate = SA_DIAG_RATE;
+        sc->samples = SA_DIAG_SAMPLES;
+        sc->loop_start = 0;
+        sc->flags = SOUND_LOOPED;
+        diag_sfx.cache = sc;
+    }
+    SA_Diag_Generate((int16_t *)diag_sfx.cache->buffer, diag_mode);
+}
+
+static void S_Diag_Info(void)
+{
+    const qboolean dsp = Cvar_VariableValue("room_off") == 0.0f;
+    Con_Printf("Acoustic diagnostic: %s, %s, volume %.2f, range %.0f, DSP %s\n",
+        S_Diag_IsSource(diag_channel) ? "placed" : "not placed",
+        diag_mode == SA_DIAG_PULSE ? "pulse" : "noise", diag_volume, diag_range,
+        dsp ? "on" : "bypassed");
+    if(S_Diag_IsSource(diag_channel))
+    {
+        const channel_t *ch = diag_channel;
+        vec3_t delta;
+        VectorSubtract(ch->origin, snd.origin, delta);
+        Con_Printf("  source (%.1f %.1f %.1f), distance %.1f, isolation %s\n",
+            ch->origin[0], ch->origin[1], ch->origin[2],
+            VectorLength(delta), S_Diag_Only() ? "on" : "off");
+        S_HRTF_InfoSource(ch);
+    }
+}
+
+static void S_Diag_Place(float distance)
+{
+    vec3_t pos;
+    qboolean isolated = S_Diag_Only();
+    channel_t *ch;
+    if(!CL_IsInGame() || !cl.worldmodel || cl.background ||
+        clgame.soundFuncs.pfnS_PaintChannels || clgame.soundFuncs.pfnS_Spatialize ||
+        clgame.soundFuncs.pfnS_UpdateChannel || snd.entnum == 0)
+    {
+        Con_Printf("Diagnostic source requires an active 3D scene and the built-in sound mixer.\n");
+        return;
+    }
+    VectorCopy(snd.origin, pos);
+    if(distance > 0.0f)
+    {
+        /* Do not place a source past a collision surface. Zero distance
+         * is useful: stand where the test source should be, then move. */
+        if(!clgame.pmove || clgame.pmove->numphysent < 1 ||
+            clgame.pmove->physents[0].model != cl.worldmodel)
+        {
+            Con_Printf("Placement trace not ready; use s_diag place at your position.\n");
+            return;
+        }
+        VectorMA(snd.origin, distance, snd.forward, pos);
+        pmtrace_t tr = CL_TraceLine(snd.origin, pos, PM_STUDIO_IGNORE|PM_CUSTOM_IGNORE);
+        if(tr.startsolid || tr.allsolid)
+        {
+            Con_Printf("Listener starts in solid geometry; try a clear location.\n");
+            return;
+        }
+        if(tr.fraction < 1.0f)
+        {
+            distance = Q_max(0.0f, distance*tr.fraction-3.0f);
+            VectorMA(snd.origin, distance, snd.forward, pos);
+        }
+    }
+    S_Diag_Stop();
+    S_Diag_Generate();
+    ch = SND_PickStaticChannel(pos, &diag_sfx);
+    if(!ch)
+    {
+        Con_Printf("No free static sound channel for diagnostic source.\n");
+        return;
+    }
+    memset(ch, 0, sizeof(*ch));
+    ch->sfx = &diag_sfx;
+    ch->flags = FL_CHAN_STATIC_SOUND|FL_CHAN_USE_LOOP;
+    ch->entnum = 0; /* fixed world position, not an entity-attached sound */
+    ch->entchannel = CHAN_STATIC;
+    ch->basePitch = PITCH_NORM;
+    ch->master_vol = (short)(diag_volume*255.0f+0.5f);
+    ch->dist_mult = 1.0f/diag_range;
+    VectorCopy(pos, ch->origin);
+    diag_channel = ch;
+    diag_isolate = isolated;
+    SND_Spatialize(ch);
+    S_Diag_Info();
+}
+
+static void S_Diag_f(void)
+{
+    const char *op = Cmd_Argv(1);
+    if(!snd.initialized)
+    {
+        Con_Printf("Audio is not initialized.\n");
+        return;
+    }
+    if(Cmd_Argc() == 1 || !Q_stricmp(op,"info"))
+    {
+        S_Diag_Info();
+        Con_Printf("s_diag place [distance] | stop | signal noise/pulse | volume 0..1 | range units | isolate 0/1 | dsp 0/1\n");
+    }
+    else if(!Q_stricmp(op,"place") && Cmd_Argc() <= 3)
+        S_Diag_Place(Cmd_Argc() == 3 ? bound(0.0f,Q_atof(Cmd_Argv(2)),512.0f) : 0.0f);
+    else if(!Q_stricmp(op,"stop"))
+    {
+        S_Diag_Stop();
+        Con_Printf("Diagnostic source stopped; normal audio restored.\n");
+    }
+    else if(!Q_stricmp(op,"signal") && Cmd_Argc() == 3)
+    {
+        if(!Q_stricmp(Cmd_Argv(2),"noise")) diag_mode = SA_DIAG_NOISE;
+        else if(!Q_stricmp(Cmd_Argv(2),"pulse")) diag_mode = SA_DIAG_PULSE;
+        else { Con_Printf("Use noise or pulse.\n"); return; }
+        if(S_Diag_IsSource(diag_channel))
+        {
+            S_Diag_Generate();
+            diag_channel->sample = 0.0;
+            S_HRTF_ResetChannel(diag_channel);
+            if(S_Diag_Only()) SX_DiagResetTail();
+        }
+        S_Diag_Info();
+    }
+    else if(!Q_stricmp(op,"volume") && Cmd_Argc() == 3)
+    {
+        diag_volume = bound(0.0f,Q_atof(Cmd_Argv(2)),1.0f);
+        if(S_Diag_IsSource(diag_channel))
+        {
+            diag_channel->master_vol = (short)(diag_volume*255.0f+0.5f);
+            SND_Spatialize(diag_channel);
+        }
+        S_Diag_Info();
+    }
+    else if(!Q_stricmp(op,"range") && Cmd_Argc() == 3)
+    {
+        diag_range = bound(128.0f,Q_atof(Cmd_Argv(2)),8192.0f);
+        if(S_Diag_IsSource(diag_channel))
+        {
+            diag_channel->dist_mult = 1.0f/diag_range;
+            SND_Spatialize(diag_channel);
+        }
+        S_Diag_Info();
+    }
+    else if(!Q_stricmp(op,"isolate") && Cmd_Argc() == 3)
+    {
+        if(!S_Diag_IsSource(diag_channel))
+        {
+            Con_Printf("Place a diagnostic source first.\n");
+            return;
+        }
+        diag_isolate = Q_atoi(Cmd_Argv(2)) != 0;
+        SX_DiagResetTail();
+        S_Diag_Info();
+    }
+    else if(!Q_stricmp(op,"dsp") && Cmd_Argc() == 3)
+    {
+        /* Use the existing independent room bypass; never alter room_type. */
+        Cvar_Set("room_off",Q_atoi(Cmd_Argv(2)) ? "0" : "1");
+        SX_DiagResetTail();
+        S_Diag_Info();
+    }
+    else Con_Printf("Use s_diag for command help.\n");
+}
+
 /*
 ====================
 S_StartSound
@@ -1003,7 +1215,7 @@ int S_GetCurrentStaticSounds( soundlist_t *pout, int size )
 	{
 		const channel_t *ch = &snd.channels[i];
 
-		if( ch->entchannel != CHAN_STATIC || !ch->sfx || !ch->sfx->name[0] )
+		if( ch->entchannel != CHAN_STATIC || !ch->sfx || !ch->sfx->name[0] || S_Diag_IsSource(ch) )
 			continue;
 
 		if( ch->words && ch->name[0] )
@@ -1048,7 +1260,7 @@ int S_GetCurrentDynamicSounds( soundlist_t *pout, int size )
 		const channel_t *ch = &snd.channels[i];
 		int looped;
 
-		if( !ch->sfx || !ch->sfx->name[0] || !Q_stricmp( ch->sfx->name, "*default" ))
+		if( !ch->sfx || !ch->sfx->name[0] || S_Diag_IsSource(ch) || !Q_stricmp( ch->sfx->name, "*default" ))
 			continue;	// don't serialize default sounds
 
 		looped = ( FBitSet( ch->flags, FL_CHAN_USE_LOOP ) && FBitSet( ch->sfx->cache->flags, SOUND_LOOPED ));
@@ -1917,6 +2129,7 @@ void S_SoundInfo_f( void )
 	Con_Printf( "%5d total_channels\n", snd.total_channels );
 
 	S_HRTF_Info();
+	S_Diag_Info();
 	S_PrintBackgroundTrackState ();
 }
 
@@ -2020,6 +2233,7 @@ qboolean S_Init( void )
 	Cmd_AddCommandWithFlags( "music", S_Music_f, "starting a background track", CMD_OVERRIDABLE );
 	Cmd_AddCommand( "soundlist", S_SoundList_f, "display loaded sounds" );
 	Cmd_AddCommand( "s_info", S_SoundInfo_f, "print sound system information" );
+	Cmd_AddCommand( "s_diag", S_Diag_f, "local acoustic diagnostic source and room DSP controls" );
 	Cmd_AddCommand( "s_fade", S_Fade_f, "fade all sounds then stop all" );
 	Cmd_AddCommand( "soundfade", S_SoundFade_f, "fade all sounds then stop all (goldsrc compatible)" );
 	Cmd_AddCommand( "+voicerecord", S_VoiceRecordStart_f, "start voice recording" );
@@ -2067,6 +2281,7 @@ void S_Shutdown( void )
 		Cmd_RemoveCommand( "music" );
 	Cmd_RemoveCommand( "soundlist" );
 	Cmd_RemoveCommand( "s_info" );
+	Cmd_RemoveCommand( "s_diag" );
 	Cmd_RemoveCommand( "s_fade" );
 	Cmd_RemoveCommand( "soundfade" );
 	Cmd_RemoveCommand( "+voicerecord" );
@@ -2079,6 +2294,10 @@ void S_Shutdown( void )
 
 	S_StopAllSounds (false);
 	S_HRTF_Shutdown();
+	Mem_Free2( &diag_sfx.cache );
+	memset( &diag_sfx, 0, sizeof(diag_sfx) );
+	diag_channel = NULL;
+	diag_isolate = false;
 	S_FreeRawChannels ();
 	S_FreeSounds ();
 	VOX_Shutdown ();

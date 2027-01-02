@@ -19,6 +19,7 @@ GNU General Public License for more details.
 #include "sa_binaural.h"
 
 static portable_samplepair_t roombuffer[(PAINTBUFFER_SIZE+1)], paintbuffer[(PAINTBUFFER_SIZE+1)];
+static portable_samplepair_t diag_discard[PAINTBUFFER_SIZE+1];
 
 #define S_MakeMixMono( x ) \
 	static void S_MixMono ## x( portable_samplepair_t *pbuf, const int *volume, const void *buf, int num_samples ) \
@@ -323,6 +324,7 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 	int num_mixed_channels = 0;
 	const qboolean hrtf = S_HRTF_Active() && num_samples == SA_FRAME && ingame && !cl.paused && cls.key_dest != key_menu && !cl.background;
 	static portable_samplepair_t hrtf_dry[SA_FRAME];
+	const qboolean isolate = S_Diag_Only();
 
 	if( num_samples <= 0 )
 		return num_mixed_channels;
@@ -339,6 +341,9 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 
 		if( !ch->sfx )
 			continue;
+
+		portable_samplepair_t *channel_dst = isolate && !S_Diag_IsSource(ch) ? diag_discard : dst;
+		if(channel_dst == diag_discard) memset(diag_discard, 0, (num_samples+1)*sizeof(*diag_discard));
 
 		if( !cl.background )
 		{
@@ -404,7 +409,7 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 
 		if( ch->words )
 		{
-			VOX_MixChannelToBuffer( dst, ch, num_samples, out_rate, pitch );
+			VOX_MixChannelToBuffer( channel_dst, ch, num_samples, out_rate, pitch );
 
 			if( FBitSet( ch->flags, FL_CHAN_SENTENCE_FINISHED ))
 				S_FreeChannel( ch );
@@ -418,10 +423,10 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 				const int vols[2] = { gain, gain };
 				memset( hrtf_dry, 0, sizeof( hrtf_dry ));
 				S_MixChannelToBuffer( hrtf_dry, ch, num_samples, out_rate, pitch, 0, 0, vols );
-				S_HRTF_Render( i, dst, hrtf_dry, dir );
+				S_HRTF_Render( i, channel_dst, hrtf_dry, dir );
 			}
 			else
-				S_MixChannelToBuffer( dst, ch, num_samples, out_rate, pitch, 0, 0, NULL );
+				S_MixChannelToBuffer( channel_dst, ch, num_samples, out_rate, pitch, 0, 0, NULL );
 
 			if( FBitSet( ch->flags, FL_CHAN_FINISHED ))
 				S_FreeChannel( ch );
@@ -468,6 +473,12 @@ static int S_MixRawChannels( int end )
 		{
 			pbuf = roombuffer;
 			num_room_channels++;
+		}
+
+		if(S_Diag_Only())
+		{
+			pbuf = diag_discard;
+			memset(diag_discard, 0, (end-snd.paintedtime+1)*sizeof(*diag_discard));
 		}
 
 		uint stop = (end < ch->s_rawend) ? end : ch->s_rawend;

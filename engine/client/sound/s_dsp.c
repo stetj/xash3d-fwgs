@@ -843,6 +843,23 @@ static void SX_CheckPresets( void )
 	ClearBits( sxste_delay.flags, FCVAR_CHANGED );
 }
 
+/* Clear signal history without changing the current room preset or delay lengths. */
+void SX_DiagResetTail(void)
+{
+    dly_t *lines[] = { &monodly, &reverbdly[0], &reverbdly[1], &stereodly };
+    for(size_t i = 0; i < ARRAYSIZE(lines); ++i)
+    {
+        dly_t *d = lines[i];
+        if(d->lpdelayline)
+            memset(d->lpdelayline, 0, d->cdelaysamplesmax * sizeof(*d->lpdelayline));
+        d->lp0 = d->lp1 = d->lp2 = 0;
+    }
+    memset(rgsxlp, 0, sizeof(rgsxlp));
+    sxamodl = sxamodr = sxamodlt = sxamodrt = 255;
+    sxmod1cur = sxmod1;
+    sxmod2cur = sxmod2;
+}
+
 /*
 ===========
 SX_RoomFX
