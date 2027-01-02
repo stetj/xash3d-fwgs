@@ -1,13 +1,13 @@
-name: Phase 2D - Windows x86 first-order reflections
+name: Phase 2E - Windows x86 acoustic response
 on:
   push:
     branches:
-      - phase2d-reflections
+      - phase2e-response
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  reflections:
+  acoustic-response:
     runs-on: windows-2022
     timeout-minutes: 30
     env:
@@ -53,7 +53,7 @@ jobs:
           fi
           cp -v steamaudio/lib/windows-x86/phonon.dll "$(dirname "$test_exe")/phonon.dll"
           "$test_exe" "$(cygpath -w "$PWD/steamaudio/lib/windows-x86/phonon.dll")"
-      - name: Run native x86 direct-occlusion smoke test
+      - name: Run native x86 direct-occlusion and response smoke test
         shell: bash
         run: |
           set -euo pipefail
@@ -103,7 +103,8 @@ jobs:
           cp -v steamaudio/lib/windows-x86/phonon.dll hrtf-artifact/
           cp Documentation/steamaudio-LICENSE.md hrtf-artifact/
           cp steamaudio/THIRDPARTY.md hrtf-artifact/steamaudio-THIRDPARTY.md
-          cp Documentation/phase2d-reflections.md hrtf-artifact/README.md
+          cp Documentation/phase2e-response.md hrtf-artifact/README.md
+          cp Documentation/phase2d-reflections.md hrtf-artifact/PHASE2D.md
           cp Documentation/phase2c-diffraction.md hrtf-artifact/PHASE2C.md
           cp Documentation/phase2b-diagnostics.md hrtf-artifact/DIAGNOSTICS.md
           cp Documentation/phase2b-occlusion.md hrtf-artifact/PHASE2B.md
@@ -115,6 +116,7 @@ jobs:
           python -c 'from pathlib import Path; assert b"local acoustic diagnostic source and room DSP controls" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without the diagnostic command"'
           python -c 'from pathlib import Path; assert b"s_hrtf_diffraction" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without diffraction"'
           python -c 'from pathlib import Path; assert b"s_hrtf_reflections" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without reflections"'
+          python -c 'from pathlib import Path; assert b"s_hrtf_response" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without response controls"'
           git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
@@ -129,12 +131,13 @@ jobs:
                   assert machine == 0x014c, (file.name, hex(machine))
                   print(file.name, "x86", hashlib.sha256(raw).hexdigest())
           PY
-      - name: Upload unsigned reflections engine
+      - name: Upload unsigned acoustic response engine
         uses: actions/upload-artifact@v7
         with:
-          name: xash3d-phase2d-win32-reflections
+          name: xash3d-phase2e-win32-response
           path: hrtf-artifact/
           if-no-files-found: error
           retention-days: 7
+
 
 

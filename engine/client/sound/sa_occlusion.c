@@ -83,14 +83,15 @@ void SA_OCC_SetGains(sa_occ_filter_t *s, const float gain[3], int immediate)
     s->initialized = 1;
 }
 
-void SA_OCC_Apply(sa_occ_filter_t *s, float *samples, int count)
+void SA_OCC_ApplyResponse(sa_occ_filter_t *s, float *samples, int count, int fast)
 {
     /* 2 cascaded one-pole LPs at 400 and 2400 Hz, plus complementary
      * residuals. All three bands sum to the original sample at unity.
      * Coefficients: 1-exp(-2*pi*f/44100), and 1-exp(-1/(44100*tau)).
-     * 35 ms closing, 60 ms opening. */
+     * Legacy: 35/60 ms. Responsive: 12/18 ms, same filter/gain targets. */
     const float lf = 0.055396f, hf = 0.289608f;
-    const float closing = 0.000647668f, opening = 0.000377857f;
+    const float closing = fast ? 0.0018878605f : 0.000647668f;
+    const float opening = fast ? 0.0012589700f : 0.000377857f;
     if(!s->initialized)
         SA_OCC_SetVisibility(s, 1.0f, 1);
     if(s->gain[0] == 1.0f && s->gain[1] == 1.0f && s->gain[2] == 1.0f &&
@@ -128,3 +129,28 @@ void SA_OCC_Apply(sa_occ_filter_t *s, float *samples, int count)
     if(fabsf(s->high2) < 1e-20f) s->high2 = 0.0f;
 }
 
+
+
+
+void SA_OCC_Apply(sa_occ_filter_t *s,float *samples,int count)
+{
+    SA_OCC_ApplyResponse(s,samples,count,0);
+}
+
+int SA_OCC_ProbeDue(double now,double last,int valid,int fast,
+    double slow_interval,double fast_interval,double min_interval,float motion_threshold,
+    const float listener[3],const float source[3],const float old_listener[3],const float old_source[3])
+{
+    if(!valid || now<last) return 1;
+    double age=now-last;
+    if(!fast) return age>=slow_interval;
+    if(age>=fast_interval) return 1;
+    if(age<min_interval) return 0;
+    float move2=0;
+    for(int k=0;k<3;k++)
+    {
+        float l=listener[k]-old_listener[k],s=source[k]-old_source[k];
+        move2+=l*l+s*s;
+    }
+    return move2>=motion_threshold*motion_threshold;
+}

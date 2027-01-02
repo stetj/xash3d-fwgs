@@ -48,6 +48,27 @@ static double tone_gain(int hz, float visibility)
     return sqrt(after/before);
 }
 
+/* Return samples required for the low-band target to reach 90% of a
+ * step, and verify max adjacent sample step on a steady input. */
+static int response_step(int fast,int opening,float *max_step)
+{
+    sa_occ_filter_t f={0};
+    float x=0.25f,prev,initial,target;
+    SA_OCC_SetVisibility(&f,opening?0.0f:1.0f,1);
+    for(int i=0;i<4096;i++) {x=0.25f;SA_OCC_ApplyResponse(&f,&x,1,fast);}
+    prev=x;initial=f.gain[0];
+    SA_OCC_SetVisibility(&f,opening?1.0f:0.0f,0);
+    target=f.target[0];
+    int crossing=0;
+    for(int n=1;n<16000;n++)
+    {
+        x=0.25f;SA_OCC_ApplyResponse(&f,&x,1,fast);
+        *max_step=fmaxf(*max_step,fabsf(x-prev));prev=x;
+        if(!crossing && fabsf(f.gain[0]-target)<=0.1f*fabsf(initial-target)) crossing=n;
+    }
+    return crossing;
+}
+
 int main(void)
 {
     const float a[3]={-30,0,5}, b[3]={30,0,5}, c[3]={-30,10,5}, d[3]={30,10,5};
@@ -106,6 +127,24 @@ int main(void)
     SA_OCC_Apply(&independent,buf,BLOCK);
     for(int i=0;i<BLOCK;i++) CHECK(buf[i]==0);
     printf("Max sample jump on constant signal during repeated coverage changes: %.8f\n",max_jump);
-    puts("PASS: ray coverage, directional invariance, three bands, smoothing, unity bypass and isolation");
+    float old_jump=0,fast_jump=0;
+    int lc=response_step(0,0,&old_jump),lo=response_step(0,1,&old_jump);
+    int fc=response_step(1,0,&fast_jump),fo=response_step(1,1,&fast_jump);
+    CHECK(lc>3500 && lc<3650 && lo>6000 && lo<6200);
+    CHECK(fc>1150 && fc<1300 && fo>1750 && fo<1900);
+    CHECK(fast_jump<0.002f);
+    printf("90%% gain step close/open: baseline %.1f/%.1f ms, responsive %.1f/%.1f ms, max sample step %.8f\n",
+        lc/44.1,lo/44.1,fc/44.1,fo/44.1,fast_jump);
+    const float still[3]={0,0,0}, moved[3]={4,0,0}, emitter[3]={50,0,0};
+    CHECK(!SA_OCC_ProbeDue(1.010,1,1,0,.05,.020,.008,3,moved,emitter,still,emitter));
+    CHECK(SA_OCC_ProbeDue(1.051,1,1,0,.05,.020,.008,3,still,emitter,still,emitter));
+    CHECK(!SA_OCC_ProbeDue(1.007,1,1,1,.05,.020,.008,3,moved,emitter,still,emitter));
+    CHECK(SA_OCC_ProbeDue(1.010,1,1,1,.05,.020,.008,3,moved,emitter,still,emitter));
+    CHECK(!SA_OCC_ProbeDue(1.010,1,1,1,.05,.020,.008,3,still,emitter,still,emitter));
+    CHECK(SA_OCC_ProbeDue(1.021,1,1,1,.05,.020,.008,3,still,emitter,still,emitter));
+    CHECK(SA_OCC_ProbeDue(0.5,1,1,1,.05,.020,.008,3,still,emitter,still,emitter));
+    CHECK(SA_OCC_ProbeDue(1,1,0,1,.05,.020,.008,3,still,emitter,still,emitter));
+    puts("PASS: ray coverage, directional invariance, three bands, smoothing, unity bypass, isolation and responsive probe/step policies");
     return 0;
 }
+

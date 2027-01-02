@@ -14,6 +14,7 @@ static CVAR_DEFINE_AUTO(s_hrtf_occlusion, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "
 
 static CVAR_DEFINE_AUTO(s_hrtf_diffraction, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental validated around-corner acoustic path");
 
+static CVAR_DEFINE_AUTO(s_hrtf_response, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "acoustic response: 0 legacy, 1 faster probes, 2 faster probes and direct/diffraction gain");
 static CVAR_DEFINE_AUTO(s_hrtf_reflections, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental first-order acoustic reflections");
 static CVAR_DEFINE_AUTO(s_hrtf_reflect_db, "-12", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "relative reflection mix in dB (-30 to -6)");
 
@@ -30,10 +31,12 @@ typedef struct
     sa_occ_filter_t occlusion;
     qboolean occ_valid;
     double last_probe;
+    float occ_listener[3],occ_source[3];
     float visibility;
     sa_dif_path_t dif_path;
     sa_occ_filter_t dif_filter;
     double last_dif_probe;
+    float dif_listener[3],dif_source[3];
     qboolean dif_valid, dif_probed, dif_live;
     int dif_silent_blocks;
     float dif_worlddir[3], dif_direction[3];
@@ -96,6 +99,7 @@ void S_HRTF_Register(void)
     Cvar_RegisterVariable(&s_hrtf);
     Cvar_RegisterVariable(&s_hrtf_occlusion);
     Cvar_RegisterVariable(&s_hrtf_diffraction);
+    Cvar_RegisterVariable(&s_hrtf_response);
     Cvar_RegisterVariable(&s_hrtf_reflections);
     Cvar_RegisterVariable(&s_hrtf_reflect_db);
 }
@@ -172,6 +176,7 @@ static void S_HRTF_OccUpdate(void)
     int n = bound(0, snd.total_channels, MAX_CHANNELS);
     int budget = 12;
     int start, last, old_hull;
+    const qboolean fast=s_hrtf_response.value>=1.0f;
 
     occ_geometry = active && s_hrtf_occlusion.value > 0.0f &&
         CL_IsInGame() && !cl.paused && cls.key_dest != key_menu && !cl.background &&
@@ -200,11 +205,9 @@ static void S_HRTF_OccUpdate(void)
     old_hull = pmove->usehull;
     pmove->usehull = 2; /* point hull, not player dimensions */
 
-    /* First probe new sources (one-shots should start already occluded),
-     * then refresh old sources roughly every 50 ms. Round-robin, bounded
-     * 12 bundles/60 point traces per update. Cached results survive
-     * arbitrary 256-sample mixer blocks. */
-    for(int pass=0; pass<2 && budget>0; ++pass)
+    /* Fast mode gives the diagnostic voice first claim on the same bounded
+     * 12-bundle budget. Others remain new-first then round-robin. */
+    for(int pass=fast?-1:0; pass<2 && budget>0; ++pass)
     {
         for(int j=0; j<n && budget>0; ++j)
         {
@@ -213,10 +216,11 @@ static void S_HRTF_OccUpdate(void)
             hrtf_voice_t *v = &voices[i];
             float dir[3], visibility;
             int gain;
+            if(pass<0 && !S_Diag_IsSource(ch)) continue;
             if((pass == 0 && v->occ_valid) || (pass == 1 && !v->occ_valid))
                 continue;
-            if(v->occ_valid && now >= v->last_probe && now - v->last_probe < 0.05)
-                continue;
+            if(!SA_OCC_ProbeDue(now,v->last_probe,v->occ_valid,fast,0.05,0.020,0.008,3.0f,
+                snd.origin,ch->origin,v->occ_listener,v->occ_source)) continue;
             if(!ch->sfx || !ch->sfx->cache || (ch->leftvol<8 && ch->rightvol<8) ||
                !S_HRTF_Direction(i, ch, ch->sfx->cache, dir, &gain))
                 continue;
@@ -227,9 +231,12 @@ static void S_HRTF_OccUpdate(void)
             v->visibility = visibility;
             v->occ_valid = true;
             v->last_probe = now;
+            VectorCopy(snd.origin,v->occ_listener);
+            VectorCopy(ch->origin,v->occ_source);
             occ_probes++;
-            last = (i+1) % n;
+            if(pass>=0) last = (i+1) % n;
             budget--;
+            if(pass<0) break; /* at most one priority diagnostic voice */
         }
     }
     pmove->usehull = old_hull;
@@ -272,6 +279,7 @@ static void S_HRTF_DifUpdate(void)
 {
     const double now=host.realtime;
     const qboolean enabled=dif_available && occ_geometry && s_hrtf_diffraction.value>0.0f;
+    const qboolean fast=s_hrtf_response.value>=1.0f;
     playermove_t *pmove=clgame.pmove;
     int n=bound(0,snd.total_channels,MAX_CHANNELS);
     int selected=-1;
@@ -299,8 +307,9 @@ static void S_HRTF_DifUpdate(void)
         if(!ch->sfx || !ch->sfx->cache || !v->occ_valid || v->visibility>=0.999f ||
             now<v->last_probe || now-v->last_probe>0.25 ||
             (ch->leftvol<8 && ch->rightvol<8)) continue;
-        if(v->dif_probed && now>=v->last_dif_probe &&
-            now-v->last_dif_probe<(v->dif_valid?0.075:0.15)) continue;
+        if(!SA_OCC_ProbeDue(now,v->last_dif_probe,v->dif_probed,fast,
+            v->dif_valid?0.075:0.15,v->dif_valid?0.035:0.060,0.016,6.0f,
+            snd.origin,ch->origin,v->dif_listener,v->dif_source)) continue;
         selected=i;
         break;
       }
@@ -317,6 +326,8 @@ static void S_HRTF_DifUpdate(void)
     pmove->usehull=old_hull;
     if(v->dif_valid) v->dif_path=path; /* retain old direction during fade-out */
     v->last_dif_probe=now;
+    VectorCopy(snd.origin,v->dif_listener);
+    VectorCopy(ch->origin,v->dif_source);
     v->dif_probed=true;
     S_HRTF_DifGain(v);
     dif_probes++;
@@ -503,6 +514,7 @@ qboolean S_HRTF_Active(void)
 
 void S_HRTF_Info(void)
 {
+    Con_Printf("Acoustic response mode: %d (0 baseline, 1 faster probes, 2 faster gain too)\n",(int)bound(0.0f,s_hrtf_response.value,2.0f));
     Con_Printf("HRTF: %s, %u source blocks rendered\n",
         active ? "active" : (s_hrtf.value > 0.0f ? SA_Error() : "off"), rendered_blocks);
     int tracked = 0, blocked = 0, indirect = 0;
@@ -533,14 +545,22 @@ void S_HRTF_InfoSource(const channel_t *ch)
     const hrtf_voice_t *v = &voices[i];
     Con_Printf("  HRTF: %s\n", active && v->live ? "rendering" : "not rendering");
     if(v->occ_valid && occ_geometry)
+    {
         Con_Printf("  Direct path %.0f%% clear; gain L/M/H %.3f/%.3f/%.3f (target %.3f/%.3f/%.3f)\n",
             100.0f*v->visibility, v->occlusion.gain[0], v->occlusion.gain[1], v->occlusion.gain[2],
             v->occlusion.target[0], v->occlusion.target[1], v->occlusion.target[2]);
+        vec3_t motion;
+        VectorSubtract(snd.origin,v->occ_listener,motion);
+        Con_Printf("  Response %d; direct probe age %.1f ms, listener moved %.1f units since probe\n",
+            (int)bound(0.0f,s_hrtf_response.value,2.0f),
+            1000.0*Q_max(0.0,host.realtime-v->last_probe),VectorLength(motion));
+    }
     else
         Con_Printf("  No current occlusion probe (off, out of range or waiting for geometry).\n");
     if(v->dif_valid)
     {
         const sa_dif_path_t *p=&v->dif_path;
+        Con_Printf("  Diffraction probe age %.1f ms\n",1000.0*Q_max(0.0,host.realtime-v->last_dif_probe));
         Con_Printf("  Diffraction: %d bend(s), path %.1f, extra %.1f, first arrival (%.1f %.1f %.1f)\n",
             p->bends,p->length,p->excess,p->points[0][0],p->points[0][1],p->points[0][2]);
         Con_Printf("  Secondary gain L/M/H %.3f/%.3f/%.3f (target %.3f/%.3f/%.3f)\n",
@@ -548,6 +568,7 @@ void S_HRTF_InfoSource(const channel_t *ch)
             v->dif_filter.target[0],v->dif_filter.target[1],v->dif_filter.target[2]);
     }
     else Con_Printf("  Diffraction: %s\n",s_hrtf_diffraction.value<=0?"off":!dif_available?"effect pool unavailable":"no verified path");
+    if(v->ref_probed) Con_Printf("  Reflection probe age %.1f ms\n",1000.0*Q_max(0.0,host.realtime-v->last_ref_probe));
     int found=0;
     for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j])
     {
@@ -624,7 +645,7 @@ static void S_HRTF_DifRender(int i, portable_samplepair_t *dst, const portable_s
         for(int n=0;n<SA_FRAME;n++) mono[n]=dry[n].left/32768.0f;
     }
     else memset(mono,0,sizeof(mono));
-    SA_OCC_Apply(f,mono,SA_FRAME);
+    SA_OCC_ApplyResponse(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
     SA_Apply(MAX_CHANNELS+i,v->dif_direction,mono,left,right);
     if(dst) S_HRTF_Add(dst);
     dif_blocks++;
@@ -698,7 +719,7 @@ void S_HRTF_BeginBlock(portable_samplepair_t *dst)
             /* SDK 4.8.1 standalone verification found GetTail could return
              * zero for a late-frame impulse; zero-input Apply drains it. */
             memset(mono, 0, sizeof(mono));
-            SA_OCC_Apply(&v->occlusion, mono, SA_FRAME);
+            SA_OCC_ApplyResponse(&v->occlusion, mono, SA_FRAME, s_hrtf_response.value>=2.0f);
             SA_Apply(i, v->direction, mono, left, right);
             if(!S_Diag_Only()) S_HRTF_Add(dst);
             S_HRTF_DifRender(i,S_Diag_Only()?NULL:dst,NULL);
@@ -752,7 +773,7 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     if(!v->live) SA_Reset(i);
     for(int n=0; n<SA_FRAME; ++n)
         mono[n] = dry[n].left / 32768.0f;
-    SA_OCC_Apply(&v->occlusion, mono, SA_FRAME);
+    SA_OCC_ApplyResponse(&v->occlusion, mono, SA_FRAME, s_hrtf_response.value>=2.0f);
     SA_Apply(i, dir, mono, left, right);
     S_HRTF_Add(dst);
     VectorCopy(dir, v->direction);
@@ -763,5 +784,6 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     v->tail_blocks = 0;
     rendered_blocks++;
 }
+
 
 

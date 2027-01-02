@@ -53,6 +53,9 @@ static qboolean diag_isolate;
 static sa_diag_mode_t diag_mode = SA_DIAG_NOISE;
 static float diag_volume = 0.5f;
 static float diag_range = 1500.0f;
+static double diag_listener_stamp;
+static float diag_mix_lead_before,diag_mix_lead_after;
+static qboolean diag_mix_timing_valid;
 
 qboolean S_Diag_IsSource(const channel_t *ch)
 {
@@ -683,6 +686,10 @@ static void S_Diag_Info(void)
         Con_Printf("  source (%.1f %.1f %.1f), distance %.1f, isolation %s\n",
             ch->origin[0], ch->origin[1], ch->origin[2],
             VectorLength(delta), S_Diag_Only() ? "on" : "off");
+        if(diag_mix_timing_valid && snd.format.speed)
+            Con_Printf("  Audio queue estimate: %.1f ms before / %.1f ms after last mix (mixahead %.1f ms); excludes hardware buffering\n",
+                diag_mix_lead_before,diag_mix_lead_after,1000.0f*s_mixahead.value);
+        Con_Printf("  Last rendered listener pose age %.1f ms\n",1000.0*Q_max(0.0,host.realtime-diag_listener_stamp));
         S_HRTF_InfoSource(ch);
     }
 }
@@ -1776,6 +1783,11 @@ static void S_UpdateChannels( void )
 
 	// updates DMA time
 	snd.soundtime = S_GetSoundtime();
+    if(snd.format.speed)
+    {
+        diag_mix_lead_before=1000.0f*Q_max(0,snd.paintedtime-snd.soundtime)/snd.format.speed;
+        diag_mix_timing_valid=true;
+    }
 
 	// soundtime - total samples that have been played out to hardware at dmaspeed
 	// paintedtime - total samples that have been mixed at speed
@@ -1797,6 +1809,9 @@ static void S_UpdateChannels( void )
 		clgame.soundFuncs.pfnS_PaintChannels( endtime );
 	else
 		S_PaintChannels( endtime );
+
+    if(snd.format.speed)
+        diag_mix_lead_after=1000.0f*Q_max(0,snd.paintedtime-snd.soundtime)/snd.format.speed;
 
 	SNDDMA_Submit();
 }
@@ -1829,6 +1844,7 @@ void S_UpdateFrame( struct ref_viewpass_s *rvp )
 	VectorCopy( rvp->vieworigin, snd.origin );
 	AngleVectors( rvp->viewangles, snd.forward, snd.right, snd.up );
 	snd.entnum = rvp->viewentity; // can be camera entity too
+    diag_listener_stamp=host.realtime;
 }
 
 /*
@@ -2313,3 +2329,4 @@ void S_Shutdown( void )
 	SNDDMA_Shutdown ();
 	Mem_FreePool( &sndpool );
 }
+
