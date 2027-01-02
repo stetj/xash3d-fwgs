@@ -74,6 +74,21 @@ int main(void)
     s.mode=2;s.calls=0;
     SA_DIF_Find(a,b,NULL,trace,&s,5,&q);
     CHECK(s.calls<=5);
+    /* Centre still clear, but a peripheral visibility ray hits the
+     * doorway frame. Pre-seed only from a confirmed blocked witness. */
+    const float edge_a[3]={-50,9,0},edge_b[3]={50,9,0},witness[3]={0,6,0};
+    s.mode=2;s.calls=0;
+    CHECK(!SA_DIF_Find(edge_a,edge_b,NULL,trace,&s,128,&q));
+    s.calls=0;
+    CHECK(SA_DIF_FindEdge(edge_a,edge_b,witness,NULL,trace,&s,128,&q));
+    CHECK(s.calls==q.rays && q.rays<=128 && validate(edge_a,edge_b,&q,&s));
+    printf("Prevalidated clear-centre edge path: %d bends, %.2f added length, %d rays\n",q.bends,q.excess,q.rays);
+    s.mode=0;s.calls=0;
+    CHECK(!SA_DIF_FindEdge(edge_a,edge_b,witness,&q,trace,&s,128,&q));
+    CHECK(s.calls==q.rays && q.rays<=128);
+    s.mode=1;s.calls=0;
+    CHECK(!SA_DIF_FindEdge(edge_a,edge_b,witness,NULL,trace,&s,128,&q));
+    CHECK(s.calls==q.rays && q.rays<=128);
     /* Independent secondary filter starts at silence, slews on and off.
      * Verify bounded sample steps and exact zero after decay. */
     sa_occ_filter_t f={0},direct={0};
@@ -97,3 +112,4 @@ int main(void)
     puts("PASS: bounded validated paths, open/closed doorway, reciprocity, cache invalidation, spectral gain and smoothing");
     return 0;
 }
+

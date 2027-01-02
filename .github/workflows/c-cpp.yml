@@ -1,13 +1,13 @@
-name: Phase 2E - Windows x86 acoustic response
+name: Phase 2F - Windows x86 edge blend
 on:
   push:
     branches:
-      - phase2e-response
+      - phase2f-edge-blend
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  acoustic-response:
+  edge-blend:
     runs-on: windows-2022
     timeout-minutes: 30
     env:
@@ -103,7 +103,8 @@ jobs:
           cp -v steamaudio/lib/windows-x86/phonon.dll hrtf-artifact/
           cp Documentation/steamaudio-LICENSE.md hrtf-artifact/
           cp steamaudio/THIRDPARTY.md hrtf-artifact/steamaudio-THIRDPARTY.md
-          cp Documentation/phase2e-response.md hrtf-artifact/README.md
+          cp Documentation/phase2f-edge.md hrtf-artifact/README.md
+          cp Documentation/phase2e-response.md hrtf-artifact/PHASE2E.md
           cp Documentation/phase2d-reflections.md hrtf-artifact/PHASE2D.md
           cp Documentation/phase2c-diffraction.md hrtf-artifact/PHASE2C.md
           cp Documentation/phase2b-diagnostics.md hrtf-artifact/DIAGNOSTICS.md
@@ -117,6 +118,7 @@ jobs:
           python -c 'from pathlib import Path; assert b"s_hrtf_diffraction" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without diffraction"'
           python -c 'from pathlib import Path; assert b"s_hrtf_reflections" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without reflections"'
           python -c 'from pathlib import Path; assert b"s_hrtf_response" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without response controls"'
+          python -c 'from pathlib import Path; assert b"s_hrtf_edge_blend" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without edge blend"'
           git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
@@ -131,13 +133,14 @@ jobs:
                   assert machine == 0x014c, (file.name, hex(machine))
                   print(file.name, "x86", hashlib.sha256(raw).hexdigest())
           PY
-      - name: Upload unsigned acoustic response engine
+      - name: Upload unsigned acoustic edge blend engine
         uses: actions/upload-artifact@v7
         with:
-          name: xash3d-phase2e-win32-response
+          name: xash3d-phase2f-win32-edge-blend
           path: hrtf-artifact/
           if-no-files-found: error
           retention-days: 7
+
 
 
 

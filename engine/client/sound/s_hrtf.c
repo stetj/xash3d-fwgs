@@ -14,6 +14,7 @@ static CVAR_DEFINE_AUTO(s_hrtf_occlusion, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "
 
 static CVAR_DEFINE_AUTO(s_hrtf_diffraction, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental validated around-corner acoustic path");
 
+static CVAR_DEFINE_AUTO(s_hrtf_edge_blend, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental adaptive edge visibility and coordinated diffraction blend");
 static CVAR_DEFINE_AUTO(s_hrtf_response, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "acoustic response: 0 legacy, 1 faster probes, 2 faster probes and direct/diffraction gain");
 static CVAR_DEFINE_AUTO(s_hrtf_reflections, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental first-order acoustic reflections");
 static CVAR_DEFINE_AUTO(s_hrtf_reflect_db, "-12", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "relative reflection mix in dB (-30 to -6)");
@@ -33,6 +34,8 @@ typedef struct
     double last_probe;
     float occ_listener[3],occ_source[3];
     float visibility;
+    sa_occ_edge_t edge;
+    qboolean dif_centre_clear;
     sa_dif_path_t dif_path;
     sa_occ_filter_t dif_filter;
     double last_dif_probe;
@@ -100,6 +103,7 @@ void S_HRTF_Register(void)
     Cvar_RegisterVariable(&s_hrtf_occlusion);
     Cvar_RegisterVariable(&s_hrtf_diffraction);
     Cvar_RegisterVariable(&s_hrtf_response);
+    Cvar_RegisterVariable(&s_hrtf_edge_blend);
     Cvar_RegisterVariable(&s_hrtf_reflections);
     Cvar_RegisterVariable(&s_hrtf_reflect_db);
 }
@@ -174,8 +178,9 @@ static void S_HRTF_OccUpdate(void)
     const double now = host.realtime;
     playermove_t *pmove = clgame.pmove;
     int n = bound(0, snd.total_channels, MAX_CHANNELS);
-    int budget = 12;
+    int budget = 12,ray_budget=120;
     int start, last, old_hull;
+    const qboolean edge=s_hrtf_edge_blend.value>0.0f;
     const qboolean fast=s_hrtf_response.value>=1.0f;
 
     occ_geometry = active && s_hrtf_occlusion.value > 0.0f &&
@@ -207,7 +212,7 @@ static void S_HRTF_OccUpdate(void)
 
     /* Fast mode gives the diagnostic voice first claim on the same bounded
      * 12-bundle budget. Others remain new-first then round-robin. */
-    for(int pass=fast?-1:0; pass<2 && budget>0; ++pass)
+    for(int pass=(fast||edge)?-1:0; pass<2 && budget>0; ++pass)
     {
         for(int j=0; j<n && budget>0; ++j)
         {
@@ -224,9 +229,22 @@ static void S_HRTF_OccUpdate(void)
             if(!ch->sfx || !ch->sfx->cache || (ch->leftvol<8 && ch->rightvol<8) ||
                !S_HRTF_Direction(i, ch, ch->sfx->cache, dir, &gain))
                 continue;
+            if(ray_budget<(edge?SA_OCC_EDGE_RAYS:SA_OCC_RAYS)) break;
             occ_ignore_ent = ch->entnum;
-            visibility = SA_OCC_Visibility(snd.origin, ch->origin, 6.0f,
-                S_HRTF_OccClearRay, pmove);
+            if(edge)
+            {
+                const int refine=v->occ_valid && v->visibility>0.0f && v->visibility<1.0f;
+                SA_OCC_EdgeVisibility(snd.origin,ch->origin,10.0f,refine,
+                    S_HRTF_OccClearRay,pmove,&v->edge);
+                visibility=v->edge.visibility;
+                ray_budget-=v->edge.rays;
+            }
+            else
+            {
+                memset(&v->edge,0,sizeof(v->edge));
+                visibility=SA_OCC_Visibility(snd.origin,ch->origin,6.0f,S_HRTF_OccClearRay,pmove);
+                ray_budget-=SA_OCC_RAYS;
+            }
             SA_OCC_SetVisibility(&v->occlusion, visibility, !v->live && !v->tail_blocks);
             v->visibility = visibility;
             v->occ_valid = true;
@@ -279,6 +297,7 @@ static void S_HRTF_DifUpdate(void)
 {
     const double now=host.realtime;
     const qboolean enabled=dif_available && occ_geometry && s_hrtf_diffraction.value>0.0f;
+    const qboolean edge=s_hrtf_edge_blend.value>0.0f;
     const qboolean fast=s_hrtf_response.value>=1.0f;
     playermove_t *pmove=clgame.pmove;
     int n=bound(0,snd.total_channels,MAX_CHANNELS);
@@ -307,7 +326,8 @@ static void S_HRTF_DifUpdate(void)
         if(!ch->sfx || !ch->sfx->cache || !v->occ_valid || v->visibility>=0.999f ||
             now<v->last_probe || now-v->last_probe>0.25 ||
             (ch->leftvol<8 && ch->rightvol<8)) continue;
-        if(!SA_OCC_ProbeDue(now,v->last_dif_probe,v->dif_probed,fast,
+        if(!(edge && v->dif_centre_clear!=v->edge.centre_clear) &&
+            !SA_OCC_ProbeDue(now,v->last_dif_probe,v->dif_probed,fast,
             v->dif_valid?0.075:0.15,v->dif_valid?0.035:0.060,0.016,6.0f,
             snd.origin,ch->origin,v->dif_listener,v->dif_source)) continue;
         selected=i;
@@ -320,8 +340,11 @@ static void S_HRTF_DifUpdate(void)
     int old_hull=pmove->usehull;
     pmove->usehull=2;
     occ_ignore_ent=ch->entnum;
-    v->dif_valid=SA_DIF_Find(snd.origin,ch->origin,&v->dif_path,
+    const float *seed=edge && v->edge.centre_clear && v->edge.witness_valid ?
+        v->edge.witness_offset : NULL;
+    v->dif_valid=SA_DIF_FindEdge(snd.origin,ch->origin,seed,&v->dif_path,
         S_HRTF_DifTrace,pmove,SA_DIF_MAX_RAYS,&path);
+    v->dif_centre_clear=v->edge.centre_clear;
     occ_ignore_ent=0;
     pmove->usehull=old_hull;
     if(v->dif_valid) v->dif_path=path; /* retain old direction during fade-out */
@@ -517,6 +540,7 @@ void S_HRTF_Info(void)
     Con_Printf("Acoustic response mode: %d (0 baseline, 1 faster probes, 2 faster gain too)\n",(int)bound(0.0f,s_hrtf_response.value,2.0f));
     Con_Printf("HRTF: %s, %u source blocks rendered\n",
         active ? "active" : (s_hrtf.value > 0.0f ? SA_Error() : "off"), rendered_blocks);
+    Con_Printf("Edge blend: %s\n",s_hrtf_edge_blend.value>0.0f?"adaptive visibility and matched diffraction gain":"original five-ray visibility");
     int tracked = 0, blocked = 0, indirect = 0;
     for(int i=0; i<MAX_CHANNELS; ++i)
     {
@@ -549,6 +573,9 @@ void S_HRTF_InfoSource(const channel_t *ch)
         Con_Printf("  Direct path %.0f%% clear; gain L/M/H %.3f/%.3f/%.3f (target %.3f/%.3f/%.3f)\n",
             100.0f*v->visibility, v->occlusion.gain[0], v->occlusion.gain[1], v->occlusion.gain[2],
             v->occlusion.target[0], v->occlusion.target[1], v->occlusion.target[2]);
+        if(s_hrtf_edge_blend.value>0.0f)
+            Con_Printf("  Edge blend: %d rays, centre %s, peripheral seed %s\n",
+                v->edge.rays,v->edge.centre_clear?"clear":"obstructed",v->edge.witness_valid?"yes":"no");
         vec3_t motion;
         VectorSubtract(snd.origin,v->occ_listener,motion);
         Con_Printf("  Response %d; direct probe age %.1f ms, listener moved %.1f units since probe\n",
@@ -645,7 +672,10 @@ static void S_HRTF_DifRender(int i, portable_samplepair_t *dst, const portable_s
         for(int n=0;n<SA_FRAME;n++) mono[n]=dry[n].left/32768.0f;
     }
     else memset(mono,0,sizeof(mono));
-    SA_OCC_ApplyResponse(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
+    if(s_hrtf_edge_blend.value>0.0f && (v->dif_valid || (v->occ_valid && v->visibility>=0.999f)))
+        SA_OCC_ApplyComplementary(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
+    else
+        SA_OCC_ApplyResponse(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
     SA_Apply(MAX_CHANNELS+i,v->dif_direction,mono,left,right);
     if(dst) S_HRTF_Add(dst);
     dif_blocks++;
@@ -784,6 +814,7 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     v->tail_blocks = 0;
     rendered_blocks++;
 }
+
 
 
 

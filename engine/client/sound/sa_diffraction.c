@@ -87,7 +87,7 @@ static int candidate(search_t *s,const float anchor[3],const float near[3],
     return found;
 }
 
-int SA_DIF_Find(const float listener[3],const float source[3],
+int SA_DIF_FindEdge(const float listener[3],const float source[3],const float *edge_offset,
     const sa_dif_path_t *previous,sa_dif_trace_fn trace,void *user,
     int max_rays,sa_dif_path_t *result)
 {
@@ -103,17 +103,26 @@ int SA_DIF_Find(const float listener[3],const float source[3],
     sub(source,listener,dir);
     s.direct=norm(dir);
     if(!(s.direct>2) || !isfinite(s.direct)) return 0;
+    float seed_l[3],seed_s[3];
+    memcpy(seed_l,listener,sizeof(seed_l));memcpy(seed_s,source,sizeof(seed_s));
     float f=query(&s,listener,source);
+    if(f>=1.0f && edge_offset)
+    {
+        /* The edge witness was measured separately; confirm it before
+         * using the hit to locate a candidate waypoint. */
+        for(int k=0;k<3;k++) {seed_l[k]+=edge_offset[k];seed_s[k]+=edge_offset[k];}
+        f=query(&s,seed_l,seed_s);
+    }
     if(f>=1.0f) { result->rays=s.used; return 0; }
-    float b=query(&s,source,listener);
+    float b=query(&s,seed_s,seed_l);
     if(f<=0 || b<=0) { result->rays=s.used; return 0; }
     if(old.bends && check(&s,old.bends,old.points,&tmp)) best=tmp;
     float t0=f*s.direct, t1=(1-b)*s.direct;
     if(t0>t1) { float swap=t0;t0=t1;t1=swap; }
     for(int k=0;k<3;k++) {
-        anchor[k]=listener[k]+dir[k]*(t0+t1)*0.5f;
-        near[k]=listener[k]+dir[k]*fmaxf(1,t0-3);
-        far[k]=listener[k]+dir[k]*fminf(s.direct-1,t1+3);
+        anchor[k]=seed_l[k]+dir[k]*(t0+t1)*0.5f;
+        near[k]=seed_l[k]+dir[k]*fmaxf(1,t0-3);
+        far[k]=seed_l[k]+dir[k]*fminf(s.direct-1,t1+3);
     }
     if(fabsf(dir[2])<0.95f) { side[0]=-dir[1];side[1]=dir[0];side[2]=0; }
     else { side[0]=0;side[1]=-dir[2];side[2]=dir[1]; }
@@ -154,4 +163,12 @@ int SA_DIF_Find(const float listener[3],const float source[3],
     *result=best;
     result->rays=s.used;
     return best.bends!=0;
+}
+
+
+
+int SA_DIF_Find(const float listener[3],const float source[3],
+    const sa_dif_path_t *previous,sa_dif_trace_fn trace,void *user,int max_rays,sa_dif_path_t *result)
+{
+    return SA_DIF_FindEdge(listener,source,NULL,previous,trace,user,max_rays,result);
 }

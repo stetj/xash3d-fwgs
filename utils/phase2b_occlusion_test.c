@@ -144,7 +144,68 @@ int main(void)
     CHECK(SA_OCC_ProbeDue(1.021,1,1,1,.05,.020,.008,3,still,emitter,still,emitter));
     CHECK(SA_OCC_ProbeDue(0.5,1,1,1,.05,.020,.008,3,still,emitter,still,emitter));
     CHECK(SA_OCC_ProbeDue(1,1,0,1,.05,.020,.008,3,still,emitter,still,emitter));
+    /* Translate across an aperture boundary; compare raw visibility steps
+     * without mistaking a slower temporal response for finer coverage. */
+    sc.mode=2;sc.gap=10;
+    sa_occ_edge_t edge={0};
+    float old_prev=1,edge_prev=1,legacy_jump=0,edge_jump=0;
+    int witnessed=0;
+    for(int j=0;j<=224;j++)
+    {
+        float y=j*0.125f,la[3]={-30,y,5},sb[3]={30,y,5};
+        float old=SA_OCC_Visibility(la,sb,6,trace,&sc);
+        sc.calls=0;
+        SA_OCC_EdgeVisibility(la,sb,10,edge_prev>0 && edge_prev<1,trace,&sc,&edge);
+        CHECK(edge.rays==sc.calls && (edge.rays==5 || edge.rays==17));
+        CHECK(edge.visibility>=0 && edge.visibility<=1);
+        if(edge.centre_clear && edge.witness_valid) witnessed=1;
+        legacy_jump=fmaxf(legacy_jump,fabsf(old-old_prev));
+        edge_jump=fmaxf(edge_jump,fabsf(edge.visibility-edge_prev));
+        old_prev=old; edge_prev=edge.visibility;
+    }
+    CHECK(witnessed && edge_prev==0 && old_prev==0);
+    CHECK(edge_jump<legacy_jump && edge_jump<=0.30f);
+    printf("Largest raw visibility step across aperture: original %.3f, adaptive %.3f\n",legacy_jump,edge_jump);
+    sc.mode=0;sc.calls=0;
+    SA_OCC_EdgeVisibility(a,b,10,0,trace,&sc,&edge);
+    CHECK(edge.visibility==1 && edge.centre_clear && !edge.witness_valid && sc.calls==5);
+    sc.mode=1;sc.calls=0;
+    SA_OCC_EdgeVisibility(a,b,10,0,trace,&sc,&edge);
+    CHECK(edge.visibility==0 && !edge.centre_clear && !edge.witness_valid && sc.calls==5);
+
+    /* Matching opposite ramps should not introduce a gain hole/overshoot
+     * when the two paths' targets change together. Test per-band states;
+     * this is not a claim about coherent binaural signal summation. */
+    sa_occ_filter_t primary={0},secondary={0};
+    const float silent[3]={0,0,0}, dif_gain[3]={.65f,.3f,.1f};
+    SA_OCC_SetVisibility(&primary,1,1);
+    SA_OCC_SetGains(&secondary,silent,1);
+    SA_OCC_SetVisibility(&primary,0,0);
+    SA_OCC_SetGains(&secondary,dif_gain,0);
+    float min_sum=1,max_sum=0;
+    for(int stage=0;stage<2;stage++)
+    {
+        if(stage) {
+            SA_OCC_SetVisibility(&primary,1,0);
+            SA_OCC_SetGains(&secondary,silent,0);
+        }
+        for(int j=0;j<16000;j++)
+        {
+            float x=.25f,z=.25f;
+            SA_OCC_ApplyResponse(&primary,&x,1,1);
+            SA_OCC_ApplyComplementary(&secondary,&z,1,1);
+            for(int k=0;k<3;k++) {
+                const float final[3]={.77f,.325f,.104f};
+                float sum=primary.gain[k]+secondary.gain[k];
+                CHECK(sum>=final[k]-.0003f && sum<=1.0003f);
+            }
+            float sum=primary.gain[0]+secondary.gain[0];
+            min_sum=fminf(min_sum,sum);max_sum=fmaxf(max_sum,sum);
+        }
+    }
+    printf("Complementary low-band gain envelope across both transitions: %.4f to %.4f\n",min_sum,max_sum);
     puts("PASS: ray coverage, directional invariance, three bands, smoothing, unity bypass, isolation and responsive probe/step policies");
     return 0;
 }
+
 

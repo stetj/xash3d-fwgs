@@ -17,4 +17,10 @@ typedef struct {
 int SA_DIF_Find(const float listener[3], const float source[3],
     const sa_dif_path_t *previous, sa_dif_trace_fn trace, void *user,
     int max_rays, sa_dif_path_t *result);
+/* When centre is clear but a peripheral ray was obstructed, use that
+ * offset as a re-traced seed only. All candidate legs still use the real
+ * source/listener positions. NULL preserves previous behavior. */
+int SA_DIF_FindEdge(const float listener[3],const float source[3],const float *edge_offset,
+    const sa_dif_path_t *previous,sa_dif_trace_fn trace,void *user,int max_rays,sa_dif_path_t *result);
 #endif
+
