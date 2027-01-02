@@ -1,14 +1,17 @@
 /* Experimental opt-in direct-path binaural mixer adapter.
- * GPL-3.0-or-later. Direct 3-band occlusion; no reflections, diffraction or delay yet. */
+ * GPL-3.0-or-later. Direct three-band occlusion and bounded secondary diffraction; no reflections or absolute delay. */
 #include "common.h"
 #include "sound.h"
 #include "client.h"
 #include "sa_binaural.h"
 #include "sa_occlusion.h"
+#include "sa_diffraction.h"
 #include "pm_local.h"
 
 static CVAR_DEFINE_AUTO(s_hrtf, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental Steam Audio binaural direct sound (headphones)");
 static CVAR_DEFINE_AUTO(s_hrtf_occlusion, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental geometry-dependent direct sound occlusion");
+
+static CVAR_DEFINE_AUTO(s_hrtf_diffraction, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental validated around-corner acoustic path");
 
 typedef struct
 {
@@ -20,6 +23,12 @@ typedef struct
     qboolean occ_valid;
     double last_probe;
     float visibility;
+    sa_dif_path_t dif_path;
+    sa_occ_filter_t dif_filter;
+    double last_dif_probe;
+    qboolean dif_valid, dif_probed, dif_live;
+    int dif_silent_blocks;
+    float dif_worlddir[3], dif_direction[3];
 } hrtf_voice_t;
 
 static hrtf_voice_t voices[MAX_CHANNELS];
@@ -27,19 +36,23 @@ static qboolean attempted, ready, active;
 static unsigned int rendered_blocks;
 static unsigned int occ_traces, occ_probes;
 static int occ_cursor, occ_ignore_ent;
-static qboolean occ_geometry;
+static qboolean occ_geometry, dif_available;
+static unsigned int dif_traces, dif_probes, dif_blocks;
+static int dif_cursor;
 static float mono[SA_FRAME], left[SA_FRAME], right[SA_FRAME];
 
 void S_HRTF_Register(void)
 {
     Cvar_RegisterVariable(&s_hrtf);
     Cvar_RegisterVariable(&s_hrtf_occlusion);
+    Cvar_RegisterVariable(&s_hrtf_diffraction);
 }
 
 static void S_HRTF_ResetVoice(int i)
 {
     if(voices[i].live || voices[i].tail_blocks)
         SA_Reset(i);
+    if(voices[i].dif_live && dif_available) SA_Reset(MAX_CHANNELS+i);
     memset(&voices[i], 0, sizeof(voices[i]));
 }
 
@@ -47,7 +60,7 @@ void S_HRTF_Clear(void)
 {
     for(int i=0; i<MAX_CHANNELS; ++i)
         S_HRTF_ResetVoice(i);
-    occ_cursor = 0;
+    occ_cursor = dif_cursor = 0;
 }
 
 void S_HRTF_ResetChannel(const channel_t *ch)
@@ -170,6 +183,92 @@ static void S_HRTF_OccUpdate(void)
     occ_cursor = last;
 }
 
+/* Independent secondary path search. Bounded to one search / 128 additional
+ * point traces per update, priority for the local diagnostic voice.
+ * Every accepted path is revalidated; stale results fade away. */
+static float S_HRTF_DifTrace(const float from[3], const float to[3], void *user)
+{
+    playermove_t *pmove = user;
+    vec3_t a,b;
+    VectorCopy(from,a);
+    VectorCopy(to,b);
+    pmtrace_t tr = PM_PlayerTraceExt(pmove,a,b,PM_STUDIO_IGNORE|PM_CUSTOM_IGNORE,
+        pmove->numphysent,pmove->physents,-1,S_HRTF_OccIgnore);
+    dif_traces++;
+    return tr.startsolid || tr.allsolid ? 0.0f : tr.fraction;
+}
+
+static void S_HRTF_DifGain(hrtf_voice_t *v)
+{
+    float gain[3] = {0,0,0};
+    if(v->dif_valid)
+        for(int k=0;k<3;k++) gain[k]=v->dif_path.gain[k]*(1.0f-v->visibility);
+    if(v->dif_valid || v->dif_filter.initialized)
+    {
+        if(!v->dif_filter.initialized && v->live)
+        {
+            const float silence[3]={0,0,0};
+            SA_OCC_SetGains(&v->dif_filter,silence,1);
+        }
+        SA_OCC_SetGains(&v->dif_filter,gain,!v->live && !v->tail_blocks);
+    }
+}
+
+static void S_HRTF_DifUpdate(void)
+{
+    const double now=host.realtime;
+    const qboolean enabled=dif_available && occ_geometry && s_hrtf_diffraction.value>0.0f;
+    playermove_t *pmove=clgame.pmove;
+    int n=bound(0,snd.total_channels,MAX_CHANNELS);
+    int selected=-1;
+    for(int i=0;i<MAX_CHANNELS;i++)
+    {
+        hrtf_voice_t *v=&voices[i];
+        if(!enabled || !snd.channels[i].sfx || !v->occ_valid || v->visibility>=0.999f ||
+            now<v->last_probe || now-v->last_probe>0.25)
+        {
+            v->dif_valid=false;
+            v->dif_probed=false;
+        }
+        else if(now<v->last_dif_probe || now-v->last_dif_probe>0.30)
+            v->dif_valid=false;
+        S_HRTF_DifGain(v);
+    }
+    if(!enabled || n<=0) return;
+    for(int pass=0;pass<2 && selected<0;pass++)
+      for(int j=0;j<n;j++)
+      {
+        int i=(dif_cursor+j)%n;
+        channel_t *ch=&snd.channels[i];
+        hrtf_voice_t *v=&voices[i];
+        if(pass==0 && !S_Diag_IsSource(ch)) continue;
+        if(!ch->sfx || !ch->sfx->cache || !v->occ_valid || v->visibility>=0.999f ||
+            now<v->last_probe || now-v->last_probe>0.25 ||
+            (ch->leftvol<8 && ch->rightvol<8)) continue;
+        if(v->dif_probed && now>=v->last_dif_probe &&
+            now-v->last_dif_probe<(v->dif_valid?0.075:0.15)) continue;
+        selected=i;
+        break;
+      }
+    if(selected<0) return;
+    channel_t *ch=&snd.channels[selected];
+    hrtf_voice_t *v=&voices[selected];
+    sa_dif_path_t path;
+    int old_hull=pmove->usehull;
+    pmove->usehull=2;
+    occ_ignore_ent=ch->entnum;
+    v->dif_valid=SA_DIF_Find(snd.origin,ch->origin,&v->dif_path,
+        S_HRTF_DifTrace,pmove,SA_DIF_MAX_RAYS,&path);
+    occ_ignore_ent=0;
+    pmove->usehull=old_hull;
+    if(v->dif_valid) v->dif_path=path; /* retain old direction during fade-out */
+    v->last_dif_probe=now;
+    v->dif_probed=true;
+    S_HRTF_DifGain(v);
+    dif_probes++;
+    dif_cursor=(selected+1)%n;
+}
+
 void S_HRTF_Update(void)
 {
     /* Called outside the DMA painting lock. No SDK allocation in the mixer. */
@@ -188,7 +287,12 @@ void S_HRTF_Update(void)
     if(!ready && !attempted)
     {
         attempted = true;
-        ready = SA_Open(NULL, snd.format.speed, MAX_CHANNELS);
+        /* A separate binaural effect per secondary arrival. Fall back to
+         * the original direct-only allocation if the larger pool fails. */
+        dif_available = SA_Open(NULL, snd.format.speed, 2*MAX_CHANNELS);
+        ready = dif_available || SA_Open(NULL, snd.format.speed, MAX_CHANNELS);
+        if(ready && !dif_available)
+            Con_Printf("HRTF: secondary effect pool unavailable; direct sound only\n");
         if(ready)
             Con_Printf("HRTF: Steam Audio ready (44.1 kHz, 256-frame, default RMS HRTF)\n");
         else
@@ -196,6 +300,7 @@ void S_HRTF_Update(void)
     }
     active = ready;
     S_HRTF_OccUpdate();
+    S_HRTF_DifUpdate();
 }
 
 qboolean S_HRTF_Active(void)
@@ -207,16 +312,20 @@ void S_HRTF_Info(void)
 {
     Con_Printf("HRTF: %s, %u source blocks rendered\n",
         active ? "active" : (s_hrtf.value > 0.0f ? SA_Error() : "off"), rendered_blocks);
-    int tracked = 0, blocked = 0;
+    int tracked = 0, blocked = 0, indirect = 0;
     for(int i=0; i<MAX_CHANNELS; ++i)
     {
         if(!voices[i].occ_valid || !snd.channels[i].sfx) continue;
         tracked++;
         if(voices[i].visibility < 0.999f) blocked++;
+        if(voices[i].dif_valid) indirect++;
     }
     Con_Printf("Occlusion: %s; %d tracked, %d obstructed; %u probes, %u traces\n",
         occ_geometry ? "active" : (s_hrtf_occlusion.value > 0.0f ? "waiting for HRTF/world" : "off"),
         tracked, blocked, occ_probes, occ_traces);
+    Con_Printf("Diffraction: %s; %d verified paths, %u probes, %u traces, %u secondary blocks\n",
+        !dif_available ? "unavailable" : s_hrtf_diffraction.value<=0 ? "off" : !occ_geometry ? "waiting for occlusion/world" : "active",
+        indirect,dif_probes,dif_traces,dif_blocks);
 }
 
 void S_HRTF_InfoSource(const channel_t *ch)
@@ -231,6 +340,16 @@ void S_HRTF_InfoSource(const channel_t *ch)
             v->occlusion.target[0], v->occlusion.target[1], v->occlusion.target[2]);
     else
         Con_Printf("  No current occlusion probe (off, out of range or waiting for geometry).\n");
+    if(v->dif_valid)
+    {
+        const sa_dif_path_t *p=&v->dif_path;
+        Con_Printf("  Diffraction: %d bend(s), path %.1f, extra %.1f, first arrival (%.1f %.1f %.1f)\n",
+            p->bends,p->length,p->excess,p->points[0][0],p->points[0][1],p->points[0][2]);
+        Con_Printf("  Secondary gain L/M/H %.3f/%.3f/%.3f (target %.3f/%.3f/%.3f)\n",
+            v->dif_filter.gain[0],v->dif_filter.gain[1],v->dif_filter.gain[2],
+            v->dif_filter.target[0],v->dif_filter.target[1],v->dif_filter.target[2]);
+    }
+    else Con_Printf("  Diffraction: %s\n",s_hrtf_diffraction.value<=0?"off":!dif_available?"effect pool unavailable":"no verified path");
 }
 
 void S_HRTF_Shutdown(void)
@@ -239,7 +358,8 @@ void S_HRTF_Shutdown(void)
     SA_Close();
     attempted = ready = active = false;
     rendered_blocks = occ_probes = occ_traces = 0;
-    occ_geometry = false;
+    occ_geometry = dif_available = false;
+    dif_traces = dif_probes = dif_blocks = 0;
 }
 
 static void S_HRTF_Add(portable_samplepair_t *dst)
@@ -252,6 +372,61 @@ static void S_HRTF_Add(portable_samplepair_t *dst)
         if(l == l) dst[n].left += (int)(bound(-4.0f, l, 4.0f) * 32768.0f);
         if(r == r) dst[n].right += (int)(bound(-4.0f, r, 4.0f) * 32768.0f);
     }
+}
+
+/* A separately filtered, binaural secondary arrival. No propagation
+ * delay or moving delay line; smooth world-space direction independently of
+ * the instantaneous listener rotation. Also drain the second HRTF tail. */
+static void S_HRTF_DifRender(int i, portable_samplepair_t *dst, const portable_samplepair_t *dry)
+{
+    hrtf_voice_t *v=&voices[i];
+    sa_occ_filter_t *f=&v->dif_filter;
+    if(!dif_available || !f->initialized) return;
+    if(!v->dif_live && f->target[0]<=0.0001f && f->gain[0]<=0.0001f) return;
+    if(!v->dif_live)
+    {
+        SA_Reset(MAX_CHANNELS+i);
+        v->dif_silent_blocks=0;
+        VectorClear(v->dif_worlddir);
+        v->dif_live=true;
+    }
+    if(dry)
+    {
+        vec3_t d,local;
+        VectorSubtract(v->dif_path.points[0],snd.origin,d);
+        if(VectorNormalizeLength(d)>0.01f)
+        {
+            if(VectorNormalizeLength(v->dif_worlddir)<0.01f)
+                VectorCopy(d,v->dif_worlddir);
+            else
+            {
+                /* ~40 ms smoothing at 256 samples / 44.1 kHz. */
+                for(int k=0;k<3;k++) local[k]=0.865f*v->dif_worlddir[k]+0.135f*d[k];
+                if(VectorNormalizeLength(local)>0.01f) VectorCopy(local,v->dif_worlddir);
+                else VectorCopy(d,v->dif_worlddir);
+            }
+        }
+        local[0]=DotProduct(v->dif_worlddir,snd.right);
+        local[1]=DotProduct(v->dif_worlddir,snd.up);
+        local[2]=-DotProduct(v->dif_worlddir,snd.forward);
+        if(VectorNormalizeLength(local)>0.9f) VectorCopy(local,v->dif_direction);
+        else VectorCopy(v->direction,v->dif_direction);
+        for(int n=0;n<SA_FRAME;n++) mono[n]=dry[n].left/32768.0f;
+    }
+    else memset(mono,0,sizeof(mono));
+    SA_OCC_Apply(f,mono,SA_FRAME);
+    SA_Apply(MAX_CHANNELS+i,v->dif_direction,mono,left,right);
+    if(dst) S_HRTF_Add(dst);
+    dif_blocks++;
+    if(f->gain[0]<=0.0001f && f->target[0]<=0.0001f)
+    {
+        if(++v->dif_silent_blocks>=4)
+        {
+            SA_Reset(MAX_CHANNELS+i);
+            v->dif_live=false;
+        }
+    }
+    else v->dif_silent_blocks=0;
 }
 
 void S_HRTF_BeginBlock(portable_samplepair_t *dst)
@@ -268,7 +443,13 @@ void S_HRTF_BeginBlock(portable_samplepair_t *dst)
             SA_OCC_Apply(&v->occlusion, mono, SA_FRAME);
             SA_Apply(i, v->direction, mono, left, right);
             if(!S_Diag_Only()) S_HRTF_Add(dst);
-            if(!--v->tail_blocks) SA_Reset(i);
+            S_HRTF_DifRender(i,S_Diag_Only()?NULL:dst,NULL);
+            if(!--v->tail_blocks)
+            {
+                SA_Reset(i);
+                if(v->dif_live) SA_Reset(MAX_CHANNELS+i);
+                v->dif_live=false;
+            }
         }
         else if(v->tail_blocks)
             S_HRTF_ResetVoice(i);
@@ -315,8 +496,10 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     SA_Apply(i, dir, mono, left, right);
     S_HRTF_Add(dst);
     VectorCopy(dir, v->direction);
+    S_HRTF_DifRender(i,dst,dry);
     v->live = true;
     v->seen = true;
     v->tail_blocks = 0;
     rendered_blocks++;
 }
+

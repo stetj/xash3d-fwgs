@@ -66,9 +66,17 @@ void SA_OCC_SetVisibility(sa_occ_filter_t *s, float visibility, int immediate)
     static const float blocked[3] = {0.12f, 0.025f, 0.004f};
     if(!(visibility >= 0.0f)) visibility = 0.0f;
     if(visibility > 1.0f) visibility = 1.0f;
+    float gain[3];
+    for(int k=0; k<3; ++k)
+        gain[k] = blocked[k] + visibility*(1.0f-blocked[k]);
+    SA_OCC_SetGains(s, gain, immediate);
+}
+
+void SA_OCC_SetGains(sa_occ_filter_t *s, const float gain[3], int immediate)
+{
     for(int k=0; k<3; ++k)
     {
-        s->target[k] = blocked[k] + visibility*(1.0f-blocked[k]);
+        s->target[k] = fmaxf(0.0f, fminf(1.0f, gain[k]));
         if(immediate || !s->initialized)
             s->gain[k] = s->target[k];
     }
@@ -119,3 +127,4 @@ void SA_OCC_Apply(sa_occ_filter_t *s, float *samples, int count)
     if(fabsf(s->high1) < 1e-20f) s->high1 = 0.0f;
     if(fabsf(s->high2) < 1e-20f) s->high2 = 0.0f;
 }
+

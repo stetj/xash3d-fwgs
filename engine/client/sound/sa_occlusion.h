@@ -21,6 +21,8 @@ float SA_OCC_Visibility(const float listener[3], const float source[3],
 /* Visibility 0=fully blocked, 1=unblocked. A new voice can start at its
  * measured gain; subsequent changes slew sample by sample at 44.1 kHz. */
 void SA_OCC_SetVisibility(sa_occ_filter_t *state, float visibility, int immediate);
+void SA_OCC_SetGains(sa_occ_filter_t *state, const float gain[3], int immediate);
 void SA_OCC_Apply(sa_occ_filter_t *state, float *samples, int count);
 
 #endif
+
