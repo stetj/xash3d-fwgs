@@ -415,6 +415,15 @@ def build(bld):
 				install_path = None,
 			)
 
+		if bld.env.STEAMAUDIO_INCLUDE:
+			bld.program(
+				source = [bld.path.find_node('client/sound/sa_reflection.c'),
+					bld.path.parent.find_node('utils/phase2d_reflection_test.c')],
+				target = 'phase2d_reflection_test',
+				includes = ['client/sound'],
+				install_path = None,
+			)
+
 		# the execution stucks on macOS, disable for now
 		if bld.env.TESTS and Utils.unversioned_sys_platform() != 'darwin':
 			fs_tg = bld.get_tgen_by_name('filesystem_stdio')
@@ -442,4 +451,5 @@ def build(bld):
 				if not hasattr(tg, 'ut_env'):
 					setattr(tg, 'ut_env', dict(os.environ))
 				tg.ut_env['DYLD_FALLBACK_FRAMEWORK_PATH'] = '/Library/Frameworks:/System/Library/Frameworks'
+
 

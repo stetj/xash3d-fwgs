@@ -1,13 +1,13 @@
-name: Phase 2C - Windows x86 diffraction prototype
+name: Phase 2D - Windows x86 first-order reflections
 on:
   push:
     branches:
-      - phase2c-diffraction
+      - phase2d-reflections
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  diffraction:
+  reflections:
     runs-on: windows-2022
     timeout-minutes: 30
     env:
@@ -83,6 +83,16 @@ jobs:
             exit 1
           fi
           "$test_exe"
+      - name: Run native x86 reflection and delay test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_exe="$(find build -iname phase2d_reflection_test.exe -print -quit)"
+          if [ -z "$test_exe" ]; then
+            echo "::error::Native reflection test executable was not built"
+            exit 1
+          fi
+          "$test_exe"
       - name: Stage engine-only binaries and verify architecture
         shell: bash
         run: |
@@ -93,7 +103,8 @@ jobs:
           cp -v steamaudio/lib/windows-x86/phonon.dll hrtf-artifact/
           cp Documentation/steamaudio-LICENSE.md hrtf-artifact/
           cp steamaudio/THIRDPARTY.md hrtf-artifact/steamaudio-THIRDPARTY.md
-          cp Documentation/phase2c-diffraction.md hrtf-artifact/README.md
+          cp Documentation/phase2d-reflections.md hrtf-artifact/README.md
+          cp Documentation/phase2c-diffraction.md hrtf-artifact/PHASE2C.md
           cp Documentation/phase2b-diagnostics.md hrtf-artifact/DIAGNOSTICS.md
           cp Documentation/phase2b-occlusion.md hrtf-artifact/PHASE2B.md
           cp Documentation/phase2a-hrtf.md hrtf-artifact/PHASE2A.md
@@ -103,6 +114,7 @@ jobs:
           python -c 'from pathlib import Path; assert b"s_hrtf_occlusion" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without the occlusion cvar"'
           python -c 'from pathlib import Path; assert b"local acoustic diagnostic source and room DSP controls" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without the diagnostic command"'
           python -c 'from pathlib import Path; assert b"s_hrtf_diffraction" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without diffraction"'
+          python -c 'from pathlib import Path; assert b"s_hrtf_reflections" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without reflections"'
           git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
@@ -117,11 +129,12 @@ jobs:
                   assert machine == 0x014c, (file.name, hex(machine))
                   print(file.name, "x86", hashlib.sha256(raw).hexdigest())
           PY
-      - name: Upload unsigned diffraction engine
+      - name: Upload unsigned reflections engine
         uses: actions/upload-artifact@v7
         with:
-          name: xash3d-phase2c-win32-diffraction
+          name: xash3d-phase2d-win32-reflections
           path: hrtf-artifact/
           if-no-files-found: error
           retention-days: 7
+
 

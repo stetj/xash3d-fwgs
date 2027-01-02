@@ -1,17 +1,25 @@
 /* Experimental opt-in direct-path binaural mixer adapter.
- * GPL-3.0-or-later. Direct three-band occlusion and bounded secondary diffraction; no reflections or absolute delay. */
+ * GPL-3.0-or-later. Direct occlusion, diffraction and verified first-order reflections; no absolute delay. */
 #include "common.h"
 #include "sound.h"
 #include "client.h"
 #include "sa_binaural.h"
 #include "sa_occlusion.h"
 #include "sa_diffraction.h"
+#include "sa_reflection.h"
 #include "pm_local.h"
 
 static CVAR_DEFINE_AUTO(s_hrtf, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental Steam Audio binaural direct sound (headphones)");
 static CVAR_DEFINE_AUTO(s_hrtf_occlusion, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental geometry-dependent direct sound occlusion");
 
 static CVAR_DEFINE_AUTO(s_hrtf_diffraction, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental validated around-corner acoustic path");
+
+static CVAR_DEFINE_AUTO(s_hrtf_reflections, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental first-order acoustic reflections");
+static CVAR_DEFINE_AUTO(s_hrtf_reflect_db, "-12", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "relative reflection mix in dB (-30 to -6)");
+
+#define SA_REF_VOICES 96
+#define SA_REF_PER_SOURCE 6 /* up to 3 selected, plus fading old paths */
+#define SA_REF_EFFECT_BASE (2*MAX_CHANNELS)
 
 typedef struct
 {
@@ -29,6 +37,10 @@ typedef struct
     qboolean dif_valid, dif_probed, dif_live;
     int dif_silent_blocks;
     float dif_worlddir[3], dif_direction[3];
+    int ref_ids[SA_REF_PER_SOURCE]; /* pool index + 1 */
+    qboolean ref_probed;
+    double last_ref_probe;
+    sa_ref_result_t ref_result;
 } hrtf_voice_t;
 
 static hrtf_voice_t voices[MAX_CHANNELS];
@@ -40,12 +52,52 @@ static qboolean occ_geometry, dif_available;
 static unsigned int dif_traces, dif_probes, dif_blocks;
 static int dif_cursor;
 static float mono[SA_FRAME], left[SA_FRAME], right[SA_FRAME];
+typedef struct {
+    int owner; /* channel index + 1, 0 = available */
+    qboolean valid,live;
+    int silent_blocks;
+    sa_ref_path_t path;
+    sa_occ_filter_t filter;
+    sa_ref_delay_t delay;
+    float worlddir[3],direction[3];
+} hrtf_ref_t;
+static hrtf_ref_t refs[SA_REF_VOICES];
+/* O(1) reset of history cursors, even when the console suspends mixing. */
+static sa_ref_history_t ref_history[MAX_CHANNELS];
+static qboolean ref_available,ref_geometry;
+static unsigned int ref_traces,ref_probes,ref_blocks;
+static int ref_cursor;
+
+static void S_HRTF_RefRelease(int idx)
+{
+    if(idx<0 || idx>=SA_REF_VOICES) return;
+    if(refs[idx].live && ref_available) SA_Reset(SA_REF_EFFECT_BASE+idx);
+    memset(&refs[idx],0,sizeof(refs[idx]));
+}
+
+static void S_HRTF_RefResetVoice(int i)
+{
+    for(int j=0;j<SA_REF_PER_SOURCE;j++)
+    {
+        if(voices[i].ref_ids[j]) S_HRTF_RefRelease(voices[i].ref_ids[j]-1);
+        voices[i].ref_ids[j]=0;
+    }
+    SA_REF_ResetHistory(&ref_history[i]);
+}
+
+static int S_HRTF_RefHasSlots(const hrtf_voice_t *v)
+{
+    for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j]) return 1;
+    return 0;
+}
 
 void S_HRTF_Register(void)
 {
     Cvar_RegisterVariable(&s_hrtf);
     Cvar_RegisterVariable(&s_hrtf_occlusion);
     Cvar_RegisterVariable(&s_hrtf_diffraction);
+    Cvar_RegisterVariable(&s_hrtf_reflections);
+    Cvar_RegisterVariable(&s_hrtf_reflect_db);
 }
 
 static void S_HRTF_ResetVoice(int i)
@@ -53,6 +105,7 @@ static void S_HRTF_ResetVoice(int i)
     if(voices[i].live || voices[i].tail_blocks)
         SA_Reset(i);
     if(voices[i].dif_live && dif_available) SA_Reset(MAX_CHANNELS+i);
+    S_HRTF_RefResetVoice(i);
     memset(&voices[i], 0, sizeof(voices[i]));
 }
 
@@ -60,7 +113,7 @@ void S_HRTF_Clear(void)
 {
     for(int i=0; i<MAX_CHANNELS; ++i)
         S_HRTF_ResetVoice(i);
-    occ_cursor = dif_cursor = 0;
+    occ_cursor = dif_cursor = ref_cursor = 0;
 }
 
 void S_HRTF_ResetChannel(const channel_t *ch)
@@ -81,7 +134,8 @@ void S_HRTF_FreeChannel(const channel_t *ch)
          * 4 zero-input frames accommodate the default dataset at 44.1 kHz.
          * Explicit stops/reuse reset immediately. */
         voices[i].live = false;
-        voices[i].tail_blocks = 4;
+        voices[i].tail_blocks = S_HRTF_RefHasSlots(&voices[i]) ?
+            SA_REF_MAX_DELAY/SA_FRAME+4 : 4;
     }
     else
         S_HRTF_ResetVoice(i);
@@ -269,6 +323,141 @@ static void S_HRTF_DifUpdate(void)
     dif_cursor=(selected+1)%n;
 }
 
+/* Reuse world-space brush normals from the prediction collision trace.
+ * Entity info is stable across changes in the physent list. */
+static int S_HRTF_RefTrace(const float from[3],const float to[3],sa_ref_hit_t *hit,void *user)
+{
+    playermove_t *pmove=user;
+    vec3_t a,b;
+    VectorCopy(from,a);VectorCopy(to,b);
+    pmtrace_t tr=PM_PlayerTraceExt(pmove,a,b,PM_STUDIO_IGNORE|PM_CUSTOM_IGNORE,
+        pmove->numphysent,pmove->physents,-1,S_HRTF_OccIgnore);
+    ref_traces++;
+    if(tr.startsolid || tr.allsolid || tr.fraction>=1.0f ||
+        tr.ent<0 || tr.ent>=pmove->numphysent) return 0;
+    VectorCopy(tr.endpos,hit->point);
+    VectorCopy(tr.plane.normal,hit->normal);
+    hit->entity=pmove->physents[tr.ent].info;
+    return 1;
+}
+
+static void S_HRTF_RefGain(hrtf_ref_t *r,float mix)
+{
+    float gain[3]={0,0,0};
+    if(r->valid)
+        for(int k=0;k<3;k++) gain[k]=r->path.gain[k]*mix;
+    SA_OCC_SetGains(&r->filter,gain,0);
+}
+
+static void S_HRTF_RefFadeVoice(hrtf_voice_t *v)
+{
+    for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j])
+    {
+        hrtf_ref_t *r=&refs[v->ref_ids[j]-1];
+        r->valid=false;
+        S_HRTF_RefGain(r,0);
+    }
+}
+
+static void S_HRTF_RefAssign(int i,const sa_ref_result_t *result,float mix)
+{
+    hrtf_voice_t *v=&voices[i];
+    int chosen[SA_REF_PER_SOURCE]={0};
+    for(int k=0;k<result->count;k++)
+    {
+        const sa_ref_path_t *p=&result->paths[k];
+        int target=-1,empty=-1;
+        for(int j=0;j<SA_REF_PER_SOURCE;j++)
+        {
+            if(!v->ref_ids[j]) { if(empty<0) empty=j;continue; }
+            if(!chosen[j] && SA_REF_SamePlane(&refs[v->ref_ids[j]-1].path,p))
+            {target=j;break;}
+        }
+        if(target<0 && empty>=0)
+        {
+            for(int j=0;j<SA_REF_VOICES;j++) if(!refs[j].owner)
+            {
+                target=empty;
+                v->ref_ids[target]=j+1;
+                refs[j].owner=i+1;
+                break;
+            }
+        }
+        if(target<0) continue; /* pool bounded; never steal a live path */
+        hrtf_ref_t *r=&refs[v->ref_ids[target]-1];
+        chosen[target]=1;
+        if(!r->filter.initialized && v->live)
+        {
+            const float silence[3]={0,0,0};
+            SA_OCC_SetGains(&r->filter,silence,1);
+        }
+        r->path=*p;
+        r->valid=true;
+        SA_REF_SetDelay(&r->delay,p->delay_samples,!r->live);
+        S_HRTF_RefGain(r,mix);
+    }
+    /* Preserve old effect and delay taps while the path fades out. */
+    for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j] && !chosen[j])
+    {
+        hrtf_ref_t *r=&refs[v->ref_ids[j]-1];
+        r->valid=false;
+        S_HRTF_RefGain(r,0);
+    }
+}
+
+static void S_HRTF_RefUpdate(void)
+{
+    const double now=host.realtime;
+    playermove_t *pmove=clgame.pmove;
+    const float mix=powf(10.0f,bound(-30.0f,s_hrtf_reflect_db.value,-6.0f)/20.0f);
+    int n=bound(0,snd.total_channels,MAX_CHANNELS),selected=-1;
+    ref_geometry=ref_available && active && s_hrtf_reflections.value>0.0f &&
+        CL_IsInGame() && !cl.paused && cls.key_dest!=key_menu && !cl.background &&
+        cl.worldmodel && pmove && pmove->numphysent>0 && pmove->physents[0].model==cl.worldmodel;
+    for(int i=0;i<MAX_CHANNELS;i++)
+    {
+        hrtf_voice_t *v=&voices[i];
+        channel_t *ch=&snd.channels[i];
+        /* A natural end preserves the already queued delayed samples. */
+        if(ref_geometry && !ch->sfx && v->tail_blocks) continue;
+        if(!ref_geometry || !ch->sfx || (S_Diag_Only() && !S_Diag_IsSource(ch)) ||
+            (ch->leftvol<8 && ch->rightvol<8))
+        {v->ref_probed=false;S_HRTF_RefFadeVoice(v);continue;}
+        if(now<v->last_ref_probe || now-v->last_ref_probe>0.35)
+        {S_HRTF_RefFadeVoice(v);continue;}
+        for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j])
+            S_HRTF_RefGain(&refs[v->ref_ids[j]-1],mix);
+    }
+    if(!ref_geometry || n<=0) return;
+    /* One bounded search per update; diagnostics first, then round-robin.
+     * Geometry selection is independent of camera orientation. */
+    for(int pass=0;pass<2 && selected<0;pass++)
+      for(int j=0;j<n;j++)
+      {
+        int i=(ref_cursor+j)%n;
+        hrtf_voice_t *v=&voices[i];
+        channel_t *ch=&snd.channels[i];
+        float dir[3];int gain;
+        if((pass==0 || S_Diag_Only()) && !S_Diag_IsSource(ch)) continue;
+        if(!ch->sfx || !ch->sfx->cache || (ch->leftvol<8 && ch->rightvol<8) ||
+            !S_HRTF_Direction(i,ch,ch->sfx->cache,dir,&gain)) continue;
+        if(v->ref_probed && now>=v->last_ref_probe &&
+            now-v->last_ref_probe<(v->ref_result.count?0.08:0.15)) continue;
+        selected=i;break;
+      }
+    if(selected<0) return;
+    channel_t *ch=&snd.channels[selected];
+    hrtf_voice_t *v=&voices[selected];
+    int old_hull=pmove->usehull;
+    pmove->usehull=2;occ_ignore_ent=ch->entnum;
+    SA_REF_Find(snd.origin,ch->origin,&v->ref_result,S_HRTF_RefTrace,pmove,
+        SA_REF_MAX_RAYS,&v->ref_result);
+    occ_ignore_ent=0;pmove->usehull=old_hull;
+    v->ref_probed=true;v->last_ref_probe=now;
+    S_HRTF_RefAssign(selected,&v->ref_result,mix);
+    ref_probes++;ref_cursor=(selected+1)%n;
+}
+
 void S_HRTF_Update(void)
 {
     /* Called outside the DMA painting lock. No SDK allocation in the mixer. */
@@ -280,7 +469,7 @@ void S_HRTF_Update(void)
     {
         if(active) S_HRTF_Clear();
         active = false;
-        occ_geometry = false;
+        occ_geometry = ref_geometry = false;
         attempted = false; /* toggling off/on retries a missing DLL */
         return;
     }
@@ -289,8 +478,11 @@ void S_HRTF_Update(void)
         attempted = true;
         /* A separate binaural effect per secondary arrival. Fall back to
          * the original direct-only allocation if the larger pool fails. */
-        dif_available = SA_Open(NULL, snd.format.speed, 2*MAX_CHANNELS);
+        ref_available = SA_Open(NULL, snd.format.speed, SA_REF_EFFECT_BASE+SA_REF_VOICES);
+        dif_available = ref_available || SA_Open(NULL, snd.format.speed, 2*MAX_CHANNELS);
         ready = dif_available || SA_Open(NULL, snd.format.speed, MAX_CHANNELS);
+        if(ready && !ref_available)
+            Con_Printf("HRTF: reflection effect pool unavailable; reflections disabled\n");
         if(ready && !dif_available)
             Con_Printf("HRTF: secondary effect pool unavailable; direct sound only\n");
         if(ready)
@@ -301,6 +493,7 @@ void S_HRTF_Update(void)
     active = ready;
     S_HRTF_OccUpdate();
     S_HRTF_DifUpdate();
+    S_HRTF_RefUpdate();
 }
 
 qboolean S_HRTF_Active(void)
@@ -326,6 +519,11 @@ void S_HRTF_Info(void)
     Con_Printf("Diffraction: %s; %d verified paths, %u probes, %u traces, %u secondary blocks\n",
         !dif_available ? "unavailable" : s_hrtf_diffraction.value<=0 ? "off" : !occ_geometry ? "waiting for occlusion/world" : "active",
         indirect,dif_probes,dif_traces,dif_blocks);
+    int ref_used=0,ref_valid=0;
+    for(int j=0;j<SA_REF_VOICES;j++) if(refs[j].owner) {ref_used++;if(refs[j].valid) ref_valid++;}
+    Con_Printf("Reflections: %s; %d verified arrivals, %d/%d slots, %u probes, %u traces, %u blocks\n",
+        !ref_available?"unavailable":s_hrtf_reflections.value<=0?"off":!ref_geometry?"waiting for world":"active",
+        ref_valid,ref_used,SA_REF_VOICES,ref_probes,ref_traces,ref_blocks);
 }
 
 void S_HRTF_InfoSource(const channel_t *ch)
@@ -350,6 +548,17 @@ void S_HRTF_InfoSource(const channel_t *ch)
             v->dif_filter.target[0],v->dif_filter.target[1],v->dif_filter.target[2]);
     }
     else Con_Printf("  Diffraction: %s\n",s_hrtf_diffraction.value<=0?"off":!dif_available?"effect pool unavailable":"no verified path");
+    int found=0;
+    for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j])
+    {
+        const hrtf_ref_t *r=&refs[v->ref_ids[j]-1];
+        if(!r->valid) continue;
+        found++;
+        Con_Printf("  Reflection %d: %.1f ms extra, point (%.1f %.1f %.1f), patch %.0f%%, gain %.3f/%.3f/%.3f\n",
+            found,r->path.delay_samples/44.1f,r->path.point[0],r->path.point[1],r->path.point[2],
+            100.0f*r->path.coverage,r->filter.target[0],r->filter.target[1],r->filter.target[2]);
+    }
+    if(!found) Con_Printf("  Reflections: %s\n",s_hrtf_reflections.value<=0?"off":!ref_available?"effect pool unavailable":"no verified arrival");
 }
 
 void S_HRTF_Shutdown(void)
@@ -358,7 +567,8 @@ void S_HRTF_Shutdown(void)
     SA_Close();
     attempted = ready = active = false;
     rendered_blocks = occ_probes = occ_traces = 0;
-    occ_geometry = dif_available = false;
+    occ_geometry = dif_available = ref_geometry = ref_available = false;
+    ref_traces = ref_probes = ref_blocks = 0;
     dif_traces = dif_probes = dif_blocks = 0;
 }
 
@@ -429,6 +639,54 @@ static void S_HRTF_DifRender(int i, portable_samplepair_t *dst, const portable_s
     else v->dif_silent_blocks=0;
 }
 
+static void S_HRTF_RefRender(int i,portable_samplepair_t *dst,const portable_samplepair_t *dry)
+{
+    hrtf_voice_t *v=&voices[i];
+    sa_ref_history_t *h=&ref_history[i];
+    if(!ref_available) return;
+    if(!S_HRTF_RefHasSlots(v) && s_hrtf_reflections.value<=0.0f)
+    {SA_REF_ResetHistory(h);return;}
+    if(dry) for(int n=0;n<SA_FRAME;n++) mono[n]=dry[n].left/32768.0f;
+    SA_REF_Push(h,dry?mono:NULL,SA_FRAME);
+    for(int j=0;j<SA_REF_PER_SOURCE;j++) if(v->ref_ids[j])
+    {
+        int idx=v->ref_ids[j]-1;
+        hrtf_ref_t *r=&refs[idx];
+        if(!r->live && !r->valid && r->filter.gain[0]<=0.0001f)
+        {S_HRTF_RefRelease(idx);v->ref_ids[j]=0;continue;}
+        if(!r->live)
+        {SA_Reset(SA_REF_EFFECT_BASE+idx);r->live=true;r->silent_blocks=0;VectorClear(r->worlddir);}
+        vec3_t d,local;
+        VectorSubtract(r->path.point,snd.origin,d);
+        if(VectorNormalizeLength(d)>0.01f)
+        {
+            if(VectorNormalizeLength(r->worlddir)<0.01f) VectorCopy(d,r->worlddir);
+            else
+            {
+                for(int k=0;k<3;k++) local[k]=0.865f*r->worlddir[k]+0.135f*d[k];
+                if(VectorNormalizeLength(local)>0.01f) VectorCopy(local,r->worlddir);
+                else VectorCopy(d,r->worlddir);
+            }
+        }
+        local[0]=DotProduct(r->worlddir,snd.right);
+        local[1]=DotProduct(r->worlddir,snd.up);
+        local[2]=-DotProduct(r->worlddir,snd.forward);
+        if(VectorNormalizeLength(local)>0.9f) VectorCopy(local,r->direction);
+        else VectorCopy(v->direction,r->direction);
+        SA_REF_Read(h,&r->delay,mono,SA_FRAME);
+        SA_OCC_Apply(&r->filter,mono,SA_FRAME);
+        SA_Apply(SA_REF_EFFECT_BASE+idx,r->direction,mono,left,right);
+        if(dst) S_HRTF_Add(dst);
+        ref_blocks++;
+        if(!r->valid && r->filter.target[0]<=0.0001f && r->filter.gain[0]<=0.0001f)
+        {
+            if(++r->silent_blocks>=4)
+            {S_HRTF_RefRelease(idx);v->ref_ids[j]=0;}
+        }
+        else r->silent_blocks=0;
+    }
+}
+
 void S_HRTF_BeginBlock(portable_samplepair_t *dst)
 {
     for(int i=0; i<MAX_CHANNELS; ++i)
@@ -444,11 +702,13 @@ void S_HRTF_BeginBlock(portable_samplepair_t *dst)
             SA_Apply(i, v->direction, mono, left, right);
             if(!S_Diag_Only()) S_HRTF_Add(dst);
             S_HRTF_DifRender(i,S_Diag_Only()?NULL:dst,NULL);
+            S_HRTF_RefRender(i,S_Diag_Only()?NULL:dst,NULL);
             if(!--v->tail_blocks)
             {
                 SA_Reset(i);
                 if(v->dif_live) SA_Reset(MAX_CHANNELS+i);
                 v->dif_live=false;
+                S_HRTF_RefResetVoice(i);
             }
         }
         else if(v->tail_blocks)
@@ -497,9 +757,11 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     S_HRTF_Add(dst);
     VectorCopy(dir, v->direction);
     S_HRTF_DifRender(i,dst,dry);
+    S_HRTF_RefRender(i,dst,dry);
     v->live = true;
     v->seen = true;
     v->tail_blocks = 0;
     rendered_blocks++;
 }
+
 

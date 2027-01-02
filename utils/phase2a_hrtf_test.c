@@ -44,8 +44,8 @@ int main(int argc,char **argv)
     CHECK(!SA_Open("Z:/nonexistent/phonon.dll",44100,2));
     CHECK(!SA_Open(argv[1],48000,2));
     clock_t start=clock();
-    CHECK(SA_Open(argv[1],44100,640));
-    printf("640 direct/secondary voices initialized in %.3f s\n",(double)(clock()-start)/CLOCKS_PER_SEC);
+    CHECK(SA_Open(argv[1],44100,736));
+    printf("736 direct/diffraction/reflection voices initialized in %.3f s\n",(double)(clock()-start)/CLOCKS_PER_SEC);
     CHECK(direction_energy(0,front,&fl,&fr));
     CHECK(direction_energy(1,ldir,&ll,&lr));
     CHECK(direction_energy(2,rdir,&rl,&rr));
@@ -84,6 +84,16 @@ int main(int argc,char **argv)
     CHECK(energy(left)+energy(right)<1e-12);
     SA_Apply(639,rdir,input,left,right);
     CHECK(energy(left)+energy(right)>1e-8);
+    CHECK(direction_energy(735,rdir,&rl,&rr));
+    CHECK(rr>rl);
+    SA_Reset(639); SA_Reset(735);
+    memset(input,0,sizeof(input)); input[SA_FRAME-1]=0.5f;
+    CHECK(SA_Apply(735,ldir,input,left,right));
+    memset(input,0,sizeof(input));
+    SA_Apply(639,rdir,input,left,right);
+    CHECK(energy(left)+energy(right)<1e-12);
+    SA_Apply(735,ldir,input,left,right);
+    CHECK(energy(left)+energy(right)>1e-8);
     SA_Close();
     SA_Close();
     CHECK(SA_Open(argv[1],44100,2));
@@ -95,4 +105,5 @@ int main(int argc,char **argv)
     puts("PASS: native API, left/right, tail, isolation, reset, moving source, fallback and reopen");
     return 0;
 }
+
 
