@@ -25,7 +25,7 @@ Keep headphone volume comfortable; begin at a low level.
 Use `s_diag info` to read the source position, distance, HRTF state, sampled
 clear path percentage and current/target low-, mid- and high-band amplitude
 gains (linear, not dB). Wait a moment after movement for the probes/filter to
-settle. A clear-path percentage is a five-ray estimate, not the energy of all
+settle. In single player, opening the console suspends in-game spatial\nprocessing, so bind `s_diag info` to an unused key (e.g. F9) and press it\nwhile in the scene, then open the console to read the captured result.\nFor fast source placement you can likewise bind `s_diag place` to an unused\nkey (e.g. F8). A clear-path percentage is a five-ray estimate, not the energy of all
 possible sound paths. The source must be audible/in range to have a current
 probe; at exactly the listener position the HRTF direction is undefined.
 

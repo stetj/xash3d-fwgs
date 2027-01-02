@@ -692,11 +692,18 @@ static void S_Diag_Place(float distance)
     vec3_t pos;
     qboolean isolated = S_Diag_Only();
     channel_t *ch;
-    if(!CL_IsInGame() || !cl.worldmodel || cl.background ||
-        clgame.soundFuncs.pfnS_PaintChannels || clgame.soundFuncs.pfnS_Spatialize ||
-        clgame.soundFuncs.pfnS_UpdateChannel || snd.entnum == 0)
+    /* CL_IsInGame() is false when the single-player console is open.
+     * The last rendered listener pose is valid in an established scene. */
+    if(cls.state != ca_active || !cl.worldmodel || cl.background || snd.entnum == 0 ||
+        (cls.key_dest != key_game && cls.key_dest != key_console))
     {
-        Con_Printf("Diagnostic source requires an active 3D scene and the built-in sound mixer.\n");
+        Con_Printf("Diagnostic source requires a loaded 3D scene with a valid listener (enter the game first).\n");
+        return;
+    }
+    if(clgame.soundFuncs.pfnS_PaintChannels || clgame.soundFuncs.pfnS_Spatialize ||
+        clgame.soundFuncs.pfnS_UpdateChannel)
+    {
+        Con_Printf("Diagnostic source requires the built-in sound mixer.\n");
         return;
     }
     VectorCopy(snd.origin, pos);
