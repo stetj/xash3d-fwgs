@@ -47,6 +47,11 @@ extern poolhandle_t sndpool;
 #define MAX_RAW_SAMPLES      16384
 #define SND_CLIP_DISTANCE    1000.0f
 
+/* Engine-owned routing metadata only; no change to channel layout,
+ * protocol, pause semantics, or original direct mix. */
+#define FL_CHAN_ROOM_DRY BIT( 6 )
+void S_StartUnlocatedSound(int ent,int chan,sound_t handle,float fvol,float attn,int pitch,int flags);
+
 extern int idsp_room;
 extern snd_globals_t snd;
 
@@ -80,6 +85,9 @@ void S_HRTF_Update(void);
 qboolean S_HRTF_Active(void);
 qboolean S_HRTF_RoomActive(void);
 void S_HRTF_RoomResetTail(void);
+qboolean S_HRTF_RoomLocalEligible(int i,const channel_t *ch,const portable_samplepair_t *dst);
+void S_HRTF_RoomLocalRender(const channel_t *ch,portable_samplepair_t *dst,
+    const portable_samplepair_t *dry);
 void S_HRTF_Info(void);
 void S_HRTF_InfoSource(const channel_t *ch);
 qboolean S_Diag_IsSource(const channel_t *ch);

@@ -159,3 +159,35 @@ void SA_ROOM_Apply(sa_room_t *r,const float *input,float *left,float *right,int 
         right[n]=clean(norm*r->wet*rr);
     }
 }
+
+/* No UI/speech/stream/ambient fallback send. AUTO is ambiguous, so
+ * require a distance-attenuated event rather than a global announcement. */
+int SA_ROOM_LocalEligible(int listener_owned,int reserved_ambient,int explicit_local,
+    int sentence,int isolated,sa_room_event_t event,int attenuated)
+{
+    if(!listener_owned || reserved_ambient || explicit_local || sentence || isolated)
+        return 0;
+    switch(event)
+    {
+        case SA_ROOM_EVENT_WEAPON:
+        case SA_ROOM_EVENT_BODY:
+        case SA_ROOM_EVENT_ITEM:
+            return 1;
+        case SA_ROOM_EVENT_AUTO:
+            return attenuated!=0;
+        default:
+            return 0;
+    }
+}
+
+float SA_ROOM_LocalWeight(float db)
+{
+    return powf(10.0f,clampf(db,-30.0f,0.0f)/20.0f);
+}
+
+float SA_ROOM_LocalSample(int left,int right,float weight)
+{
+    /* Stereo average in float, not an integer sum; keep the original
+     * panned dry samples untouched and avoid signed overflow. */
+    return ((float)left+(float)right)*(weight/65536.0f);
+}

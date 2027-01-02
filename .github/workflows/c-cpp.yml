@@ -1,13 +1,13 @@
-name: Phase 2G - Windows x86 room acoustics
+name: Phase 2H - Windows x86 player room sends
 on:
   push:
     branches:
-      - phase2g-room
+      - phase2h-player-room
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  room-acoustics:
+  player-room:
     runs-on: windows-2022
     timeout-minutes: 30
     env:
@@ -93,7 +93,7 @@ jobs:
             exit 1
           fi
           "$test_exe"
-      - name: Run native x86 geometry and late reverberation test
+      - name: Run native x86 geometry, late reverberation and player routing test
         shell: bash
         run: |
           set -euo pipefail
@@ -113,7 +113,8 @@ jobs:
           cp -v steamaudio/lib/windows-x86/phonon.dll hrtf-artifact/
           cp Documentation/steamaudio-LICENSE.md hrtf-artifact/
           cp steamaudio/THIRDPARTY.md hrtf-artifact/steamaudio-THIRDPARTY.md
-          cp Documentation/phase2g-room.md hrtf-artifact/README.md
+          cp Documentation/phase2h-player-room.md hrtf-artifact/README.md
+          cp Documentation/phase2g-room.md hrtf-artifact/PHASE2G.md
           cp Documentation/phase2f-edge.md hrtf-artifact/PHASE2F.md
           cp Documentation/phase2e-response.md hrtf-artifact/PHASE2E.md
           cp Documentation/phase2d-reflections.md hrtf-artifact/PHASE2D.md
@@ -131,6 +132,7 @@ jobs:
           python -c 'from pathlib import Path; assert b"s_hrtf_response" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without response controls"'
           python -c 'from pathlib import Path; assert b"s_hrtf_edge_blend" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without edge blend"'
           python -c 'from pathlib import Path; assert b"s_hrtf_room_wet_only" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without room controls"'
+          python -c 'from pathlib import Path; assert b"s_hrtf_room_local_db" in Path("hrtf-artifact/xash.dll").read_bytes(), "Engine was built without player room controls"'
           git rev-parse HEAD > hrtf-artifact/build-commit.txt
           python - <<'PY'
           import pathlib, struct, hashlib
@@ -145,10 +147,10 @@ jobs:
                   assert machine == 0x014c, (file.name, hex(machine))
                   print(file.name, "x86", hashlib.sha256(raw).hexdigest())
           PY
-      - name: Upload unsigned acoustic room engine
+      - name: Upload unsigned player-room acoustic engine
         uses: actions/upload-artifact@v7
         with:
-          name: xash3d-phase2g-win32-room
+          name: xash3d-phase2h-win32-player-room
           path: hrtf-artifact/
           if-no-files-found: error
           retention-days: 7

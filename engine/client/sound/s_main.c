@@ -851,7 +851,7 @@ it will never be restarted.  Use StartStaticSound (pass CHAN_STATIC to EMIT_SOUN
 SV_StartSound.
 ====================
 */
-void S_StartSound( const vec3_t pos, int ent, int chan, sound_t handle, float fvol, float attn, int pitch, int flags )
+static void S_StartSoundInternal( const vec3_t pos, int ent, int chan, sound_t handle, float fvol, float attn, int pitch, int flags, qboolean room_dry )
 {
 	wavdata_t	*pSource;
 	sfx_t	*sfx = NULL;
@@ -907,6 +907,9 @@ void S_StartSound( const vec3_t pos, int ent, int chan, sound_t handle, float fv
 
 	if( FBitSet( flags, SND_LOCALSOUND ))
 		SetBits( target_chan->flags, FL_CHAN_LOCAL_SOUND );
+
+	if( room_dry )
+		SetBits( target_chan->flags, FL_CHAN_ROOM_DRY );
 
 	target_chan->dist_mult = (attn / SND_CLIP_DISTANCE);
 	target_chan->master_vol = vol;
@@ -965,6 +968,18 @@ void S_StartSound( const vec3_t pos, int ent, int chan, sound_t handle, float fv
 
 	// Init client entity mouth movement vars
 	SND_InitMouth( ent, chan );
+}
+
+void S_StartSound( const vec3_t pos, int ent, int chan, sound_t handle, float fvol, float attn, int pitch, int flags )
+{
+	S_StartSoundInternal( pos, ent, chan, handle, fvol, attn, pitch, flags, false );
+}
+
+/* Unlocated client playback (often HUD/notifications) shares CHAN_ITEM
+ * with real events. Mark it without changing the old playback flags. */
+void S_StartUnlocatedSound(int ent,int chan,sound_t handle,float fvol,float attn,int pitch,int flags)
+{
+	S_StartSoundInternal( NULL, ent, chan, handle, fvol, attn, pitch, flags, true );
 }
 
 /*

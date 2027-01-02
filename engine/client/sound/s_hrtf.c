@@ -23,6 +23,8 @@ static CVAR_DEFINE_AUTO(s_hrtf_room, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "exper
 static CVAR_DEFINE_AUTO(s_hrtf_room_db, "-9", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "late room wet mix in dB (-30 to 0)");
 static CVAR_DEFINE_AUTO(s_hrtf_room_decay, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "late room decay multiplier (0.5 to 2)");
 static CVAR_DEFINE_AUTO(s_hrtf_room_wet_only, "0", FCVAR_FILTERABLE, "diagnostic-only isolated late reverberation");
+static CVAR_DEFINE_AUTO(s_hrtf_room_local, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "send eligible player-owned world events to late room reverberation");
+static CVAR_DEFINE_AUTO(s_hrtf_room_local_db, "-6", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "local player room send trim in dB (-30 to 0)");
 
 #define SA_REF_VOICES 96
 #define SA_REF_PER_SOURCE 6 /* up to 3 selected, plus fading old paths */
@@ -32,6 +34,7 @@ typedef struct
 {
     qboolean live;
     qboolean seen;
+    qboolean room_dry;
     int tail_blocks;
     float direction[3];
     sa_occ_filter_t occlusion;
@@ -80,7 +83,7 @@ static unsigned int ref_traces,ref_probes,ref_blocks;
 static int ref_cursor;
 
 /* One diffuse, listener-local late field for the audible spatial mixer.
- * A separate send bus excludes raw music/voice, local UI, and discarded
+ * Includes eligible legacy-panned player events. The send bus excludes raw music/voice, local UI, and discarded
  * channels when the diagnostic source is isolated. */
 static sa_room_t room_fdn;
 static sa_room_profile_t room_profile;
@@ -89,6 +92,8 @@ static double room_last_probe,room_last_valid;
 static vec3_t room_listener;
 static float room_mix_last,room_decay_last;
 static unsigned int room_probes,room_traces,room_blocks;
+static unsigned int room_local_blocks[5];
+static float room_local_weight;
 static float room_send[SA_FRAME],room_left[SA_FRAME],room_right[SA_FRAME];
 static portable_samplepair_t *room_dst;
 
@@ -105,11 +110,53 @@ static void S_HRTF_RoomClear(void)
     memset(&room_profile,0,sizeof(room_profile));
 }
 
-static void S_HRTF_RoomSend(portable_samplepair_t *dst,const float *signal,float weight)
+static void S_HRTF_RoomSend(int i,portable_samplepair_t *dst,const float *signal,float weight)
 {
-    if(!room_active || !room_fdn.initialized || !dst || dst!=room_dst)
+    if(!room_active || !room_fdn.initialized || !dst || dst!=room_dst || voices[i].room_dry)
         return;
     for(int n=0;n<SA_FRAME;n++) room_send[n]+=weight*signal[n];
+}
+
+
+/* Keep engine categories explicit; the pure routing policy is tested
+ * without any dependence on game data or names. CHAN_VOICE/STREAM,
+ * static/global sounds and unknown channels are deliberately not mapped. */
+static sa_room_event_t S_HRTF_RoomEvent(const channel_t *ch)
+{
+    switch(ch->entchannel)
+    {
+        case CHAN_WEAPON: return SA_ROOM_EVENT_WEAPON;
+        case CHAN_BODY: return SA_ROOM_EVENT_BODY;
+        case CHAN_ITEM: return SA_ROOM_EVENT_ITEM;
+        case CHAN_AUTO: return SA_ROOM_EVENT_AUTO;
+        default: return SA_ROOM_EVENT_OTHER;
+    }
+}
+
+qboolean S_HRTF_RoomLocalEligible(int i,const channel_t *ch,const portable_samplepair_t *dst)
+{
+    if(!room_active || !room_fdn.initialized || s_hrtf_room_local.value<=0.0f ||
+        !dst || dst!=room_dst)
+        return false;
+    return SA_ROOM_LocalEligible(snd.entnum>0 && ch->entnum==snd.entnum,i<NUM_AMBIENTS,
+        (ch->flags & (FL_CHAN_LOCAL_SOUND|FL_CHAN_ROOM_DRY))!=0,ch->words!=NULL,S_Diag_Only(),
+        S_HRTF_RoomEvent(ch),ch->dist_mult>0.0f)!=0;
+}
+
+/* The legacy resampler has already run exactly once into a clean scratch
+ * block. Copy its integer contributions verbatim, and independently
+ * fold them to the room send. No second source read or HRTF reposition. */
+void S_HRTF_RoomLocalRender(const channel_t *ch,portable_samplepair_t *dst,
+    const portable_samplepair_t *dry)
+{
+    const sa_room_event_t event=S_HRTF_RoomEvent(ch);
+    for(int n=0;n<SA_FRAME;n++)
+    {
+        dst[n].left+=dry[n].left;
+        dst[n].right+=dry[n].right;
+        room_send[n]+=SA_ROOM_LocalSample(dry[n].left,dry[n].right,room_local_weight);
+    }
+    room_local_blocks[event]++;
 }
 
 
@@ -149,6 +196,8 @@ void S_HRTF_Register(void)
     Cvar_RegisterVariable(&s_hrtf_room_db);
     Cvar_RegisterVariable(&s_hrtf_room_decay);
     Cvar_RegisterVariable(&s_hrtf_room_wet_only);
+    Cvar_RegisterVariable(&s_hrtf_room_local);
+    Cvar_RegisterVariable(&s_hrtf_room_local_db);
 }
 
 static void S_HRTF_ResetVoice(int i)
@@ -597,6 +646,7 @@ static void S_HRTF_RoomUpdate(void)
         SX_DiagResetTail();
         room_active=true;
     }
+    room_local_weight=SA_ROOM_LocalWeight(s_hrtf_room_local_db.value);
     if(updated || !room_fdn.initialized || room_mix_last!=s_hrtf_room_db.value ||
         room_decay_last!=s_hrtf_room_decay.value)
     {
@@ -626,6 +676,10 @@ static void S_HRTF_RoomInfo(void)
         bound(.15f,room_profile.rt60[2]*bound(.5f,s_hrtf_room_decay.value,2.0f),5.0f));
     Con_Printf("  Late mix %.1f dB, room strength %.2f, %u probes, %u traces, %u blocks; legacy DSP bypassed\n",
         s_hrtf_room_db.value,room_profile.wet,room_probes,room_traces,room_blocks);
+    Con_Printf("  Player room sends: %s, trim %.1f dB; cumulative source blocks weapon %u, body %u, item %u, auto %u\n",
+        s_hrtf_room_local.value>0.0f?"on":"off",bound(-30.0f,s_hrtf_room_local_db.value,0.0f),
+        room_local_blocks[SA_ROOM_EVENT_WEAPON],room_local_blocks[SA_ROOM_EVENT_BODY],
+        room_local_blocks[SA_ROOM_EVENT_ITEM],room_local_blocks[SA_ROOM_EVENT_AUTO]);
 }
 
 void S_HRTF_Update(void)
@@ -759,6 +813,7 @@ void S_HRTF_Shutdown(void)
     ref_traces = ref_probes = ref_blocks = 0;
     dif_traces = dif_probes = dif_blocks = 0;
     room_traces = room_probes = room_blocks = 0;
+    memset(room_local_blocks,0,sizeof(room_local_blocks));
 }
 
 static void S_HRTF_Add(portable_samplepair_t *dst)
@@ -819,7 +874,7 @@ static void S_HRTF_DifRender(int i, portable_samplepair_t *dst, const portable_s
         SA_OCC_ApplyComplementary(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
     else
         SA_OCC_ApplyResponse(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
-    S_HRTF_RoomSend(dst,mono,.75f);
+    S_HRTF_RoomSend(i,dst,mono,.75f);
     SA_Apply(MAX_CHANNELS+i,v->dif_direction,mono,left,right);
     if(dst) S_HRTF_Add(dst);
     dif_blocks++;
@@ -870,7 +925,7 @@ static void S_HRTF_RefRender(int i,portable_samplepair_t *dst,const portable_sam
         else VectorCopy(v->direction,r->direction);
         SA_REF_Read(h,&r->delay,mono,SA_FRAME);
         SA_OCC_Apply(&r->filter,mono,SA_FRAME);
-        S_HRTF_RoomSend(dst,mono,.25f);
+        S_HRTF_RoomSend(i,dst,mono,.25f);
         SA_Apply(SA_REF_EFFECT_BASE+idx,r->direction,mono,left,right);
         if(dst) S_HRTF_Add(dst);
         ref_blocks++;
@@ -960,11 +1015,12 @@ qboolean S_HRTF_Direction(int i, const channel_t *ch, const wavdata_t *sc, float
 void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_t *dry, const float dir[3])
 {
     hrtf_voice_t *v = &voices[i];
+    v->room_dry=(snd.channels[i].flags & (FL_CHAN_LOCAL_SOUND|FL_CHAN_ROOM_DRY))!=0;
     if(!v->live) SA_Reset(i);
     for(int n=0; n<SA_FRAME; ++n)
         mono[n] = dry[n].left / 32768.0f;
     SA_OCC_ApplyResponse(&v->occlusion, mono, SA_FRAME, s_hrtf_response.value>=2.0f);
-    S_HRTF_RoomSend(dst,mono,1.0f);
+    S_HRTF_RoomSend(i,dst,mono,1.0f);
     SA_Apply(i, dir, mono, left, right);
     S_HRTF_Add(dst);
     VectorCopy(dir, v->direction);

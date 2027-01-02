@@ -41,4 +41,15 @@ void SA_ROOM_SetProfile(sa_room_t *r,const sa_room_profile_t *p,float mix_db,flo
 /* Wet output ONLY. Mono input may be NULL to drain the tail. */
 void SA_ROOM_Apply(sa_room_t *r,const float *input,float *left,float *right,int count);
 
+/* Explicit policy for legacy-panned listener-owned effects. Engine channel
+ * IDs are mapped by the adapter, never inferred from asset names. */
+typedef enum {
+    SA_ROOM_EVENT_OTHER=0, SA_ROOM_EVENT_WEAPON, SA_ROOM_EVENT_BODY,
+    SA_ROOM_EVENT_ITEM, SA_ROOM_EVENT_AUTO
+} sa_room_event_t;
+int SA_ROOM_LocalEligible(int listener_owned,int reserved_ambient,int explicit_local,
+    int sentence,int isolated,sa_room_event_t event,int attenuated);
+float SA_ROOM_LocalWeight(float db);
+float SA_ROOM_LocalSample(int left,int right,float weight);
+
 #endif

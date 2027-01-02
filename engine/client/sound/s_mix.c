@@ -425,6 +425,14 @@ static int S_MixNormalChannelsToRoombuffer( portable_samplepair_t *dst, int end 
 				S_MixChannelToBuffer( hrtf_dry, ch, num_samples, out_rate, pitch, 0, 0, vols );
 				S_HRTF_Render( i, channel_dst, hrtf_dry, dir );
 			}
+			else if( hrtf && S_HRTF_RoomLocalEligible( i, ch, channel_dst ))
+			{
+				// Same legacy volumes, pitch, loop and resampling; take a copy
+				// for the wet bus without advancing the source a second time.
+				memset( hrtf_dry, 0, sizeof( hrtf_dry ));
+				S_MixChannelToBuffer( hrtf_dry, ch, num_samples, out_rate, pitch, 0, 0, NULL );
+				S_HRTF_RoomLocalRender( ch, channel_dst, hrtf_dry );
+			}
 			else
 				S_MixChannelToBuffer( channel_dst, ch, num_samples, out_rate, pitch, 0, 0, NULL );
 

@@ -77,6 +77,25 @@ static double spectral_decay(const sa_room_profile_t *p,int hz)
     return late/fmax(near,1e-30);
 }
 
+/* Inject a synthetic player event through the actual eligibility and
+ * stereo-fold functions, then run the unchanged room FDN to its tail. */
+static double local_tail(const sa_room_profile_t *p,sa_room_event_t event,
+    int local_flag,int isolated,float db)
+{
+    prepare(&room,p);
+    const int eligible=SA_ROOM_LocalEligible(1,0,local_flag,0,isolated,event,1);
+    const float weight=SA_ROOM_LocalWeight(db);
+    double energy=0;
+    for(int j=0;j<190;j++)
+    {
+        for(int n=0;n<256;n++)
+            in[n]=(j==0 && n==0 && eligible)?SA_ROOM_LocalSample(16384,16384,weight):0;
+        SA_ROOM_Apply(&room,in,l,r,256);
+        for(int n=0;n<256;n++) energy+=(double)l[n]*l[n]+(double)r[n]*r[n];
+    }
+    return energy;
+}
+
 int main(void)
 {
     const float origin[3]={0,0,0};
@@ -142,6 +161,39 @@ int main(void)
     SA_ROOM_Apply(&room,NULL,l,r,256);
     for(int i=0;i<256;i++) CHECK(l[i]==0 && r[i]==0);
     printf("Stress test peak %.3f; smooth geometry change, tail convergence, reset silence pass\n",peak);
-    puts("PASS: 26-ray profile, enclosure/open-space attenuation, spectral late decay, decorrelation and fixed-delay transitions");
+    /* Exact policy coverage: all exclusions take precedence, AUTO requires
+     * attenuation, weapon/body/item are deliberate physical channels. */
+    int cases=0;
+    for(int owned=0;owned<=1;owned++)
+      for(int ambient=0;ambient<=1;ambient++)
+        for(int ui=0;ui<=1;ui++)
+          for(int sentence=0;sentence<=1;sentence++)
+            for(int isolated=0;isolated<=1;isolated++)
+              for(int event=SA_ROOM_EVENT_OTHER;event<=SA_ROOM_EVENT_AUTO;event++)
+                for(int atten=0;atten<=1;atten++)
+                {
+                    const int want=owned && !ambient && !ui && !sentence && !isolated &&
+                        (event==SA_ROOM_EVENT_WEAPON || event==SA_ROOM_EVENT_BODY ||
+                         event==SA_ROOM_EVENT_ITEM || (event==SA_ROOM_EVENT_AUTO && atten));
+                    CHECK(SA_ROOM_LocalEligible(owned,ambient,ui,sentence,isolated,
+                        (sa_room_event_t)event,atten)==want);
+                    cases++;
+                }
+    CHECK(!SA_ROOM_LocalEligible(1,0,0,0,0,(sa_room_event_t)99,1));
+    CHECK(fabsf(SA_ROOM_LocalWeight(-6)-.5011872f)<.00001f);
+    CHECK(SA_ROOM_LocalWeight(9)==1 && SA_ROOM_LocalWeight(-100)==SA_ROOM_LocalWeight(-30));
+    CHECK(SA_ROOM_LocalSample(32768,32768,1)==1);
+    CHECK(SA_ROOM_LocalSample(32768,0,1)==.5f);
+    CHECK(SA_ROOM_LocalSample(32768,-32768,1)==0);
+    CHECK(SA_ROOM_LocalSample(-16384,-16384,1)==-.5f);
+    const double full=local_tail(&big,SA_ROOM_EVENT_WEAPON,0,0,0);
+    const double trim=local_tail(&big,SA_ROOM_EVENT_BODY,0,0,-6);
+    CHECK(full>0 && fabs(10*log10(trim/full)+6)<.01);
+    CHECK(local_tail(&big,SA_ROOM_EVENT_WEAPON,1,0,0)==0);
+    CHECK(local_tail(&big,SA_ROOM_EVENT_BODY,0,1,0)==0);
+    CHECK(local_tail(&big,SA_ROOM_EVENT_OTHER,0,0,0)==0);
+    printf("Player room send: %d policy cases; measured tail trim %.2f dB; UI, isolation and non-event silence pass\n",
+        cases,10*log10(trim/full));
+    puts("PASS: 26-ray profile, enclosure/open-space attenuation, spectral late decay, decorrelation, fixed-delay transitions and local routing");
     return 0;
 }
