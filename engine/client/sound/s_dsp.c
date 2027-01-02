@@ -846,6 +846,7 @@ static void SX_CheckPresets( void )
 /* Clear signal history without changing the current room preset or delay lengths. */
 void SX_DiagResetTail(void)
 {
+    S_HRTF_RoomResetTail();
     dly_t *lines[] = { &monodly, &reverbdly[0], &reverbdly[1], &stereodly };
     for(size_t i = 0; i < ARRAYSIZE(lines); ++i)
     {

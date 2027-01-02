@@ -600,7 +600,7 @@ void S_PaintChannels( int endtime )
 		room_channels += S_MixRawChannels( end );
 
 		// now process DSP and mix result into paintbuffer
-		if( cls.key_dest != key_menu )
+		if( cls.key_dest != key_menu && !S_HRTF_RoomActive() )
 			SX_RoomFX( roombuffer, num_samples );
 
 		if( room_channels > 0 || cls.key_dest != key_menu )

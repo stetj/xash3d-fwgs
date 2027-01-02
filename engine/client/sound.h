@@ -78,6 +78,8 @@ void S_PaintChannels( int endtime );
 void S_HRTF_Register(void);
 void S_HRTF_Update(void);
 qboolean S_HRTF_Active(void);
+qboolean S_HRTF_RoomActive(void);
+void S_HRTF_RoomResetTail(void);
 void S_HRTF_Info(void);
 void S_HRTF_InfoSource(const channel_t *ch);
 qboolean S_Diag_IsSource(const channel_t *ch);

@@ -7,6 +7,7 @@
 #include "sa_occlusion.h"
 #include "sa_diffraction.h"
 #include "sa_reflection.h"
+#include "sa_room.h"
 #include "pm_local.h"
 
 static CVAR_DEFINE_AUTO(s_hrtf, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental Steam Audio binaural direct sound (headphones)");
@@ -18,6 +19,10 @@ static CVAR_DEFINE_AUTO(s_hrtf_edge_blend, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, 
 static CVAR_DEFINE_AUTO(s_hrtf_response, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "acoustic response: 0 legacy, 1 faster probes, 2 faster probes and direct/diffraction gain");
 static CVAR_DEFINE_AUTO(s_hrtf_reflections, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental first-order acoustic reflections");
 static CVAR_DEFINE_AUTO(s_hrtf_reflect_db, "-12", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "relative reflection mix in dB (-30 to -6)");
+static CVAR_DEFINE_AUTO(s_hrtf_room, "0", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "experimental geometry-derived late room reverberation (replaces legacy DSP)");
+static CVAR_DEFINE_AUTO(s_hrtf_room_db, "-9", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "late room wet mix in dB (-30 to 0)");
+static CVAR_DEFINE_AUTO(s_hrtf_room_decay, "1", FCVAR_ARCHIVE|FCVAR_FILTERABLE, "late room decay multiplier (0.5 to 2)");
+static CVAR_DEFINE_AUTO(s_hrtf_room_wet_only, "0", FCVAR_FILTERABLE, "diagnostic-only isolated late reverberation");
 
 #define SA_REF_VOICES 96
 #define SA_REF_PER_SOURCE 6 /* up to 3 selected, plus fading old paths */
@@ -74,6 +79,40 @@ static qboolean ref_available,ref_geometry;
 static unsigned int ref_traces,ref_probes,ref_blocks;
 static int ref_cursor;
 
+/* One diffuse, listener-local late field for the audible spatial mixer.
+ * A separate send bus excludes raw music/voice, local UI, and discarded
+ * channels when the diagnostic source is isolated. */
+static sa_room_t room_fdn;
+static sa_room_profile_t room_profile;
+static qboolean room_active,room_probed;
+static double room_last_probe,room_last_valid;
+static vec3_t room_listener;
+static float room_mix_last,room_decay_last;
+static unsigned int room_probes,room_traces,room_blocks;
+static float room_send[SA_FRAME],room_left[SA_FRAME],room_right[SA_FRAME];
+static portable_samplepair_t *room_dst;
+
+void S_HRTF_RoomResetTail(void)
+{
+    if(room_fdn.initialized) SA_ROOM_Reset(&room_fdn);
+}
+
+static void S_HRTF_RoomClear(void)
+{
+    S_HRTF_RoomResetTail();
+    room_active=room_probed=false;
+    room_dst=NULL;
+    memset(&room_profile,0,sizeof(room_profile));
+}
+
+static void S_HRTF_RoomSend(portable_samplepair_t *dst,const float *signal,float weight)
+{
+    if(!room_active || !room_fdn.initialized || !dst || dst!=room_dst)
+        return;
+    for(int n=0;n<SA_FRAME;n++) room_send[n]+=weight*signal[n];
+}
+
+
 static void S_HRTF_RefRelease(int idx)
 {
     if(idx<0 || idx>=SA_REF_VOICES) return;
@@ -106,6 +145,10 @@ void S_HRTF_Register(void)
     Cvar_RegisterVariable(&s_hrtf_edge_blend);
     Cvar_RegisterVariable(&s_hrtf_reflections);
     Cvar_RegisterVariable(&s_hrtf_reflect_db);
+    Cvar_RegisterVariable(&s_hrtf_room);
+    Cvar_RegisterVariable(&s_hrtf_room_db);
+    Cvar_RegisterVariable(&s_hrtf_room_decay);
+    Cvar_RegisterVariable(&s_hrtf_room_wet_only);
 }
 
 static void S_HRTF_ResetVoice(int i)
@@ -122,6 +165,7 @@ void S_HRTF_Clear(void)
     for(int i=0; i<MAX_CHANNELS; ++i)
         S_HRTF_ResetVoice(i);
     occ_cursor = dif_cursor = ref_cursor = 0;
+    S_HRTF_RoomClear();
 }
 
 void S_HRTF_ResetChannel(const channel_t *ch)
@@ -492,6 +536,98 @@ static void S_HRTF_RefUpdate(void)
     ref_probes++;ref_cursor=(selected+1)%n;
 }
 
+/* Same point-hull collision geometry as early arrivals, with independent
+ * statistics and a listener-only 26-ray probe at bounded intervals. */
+static float S_HRTF_RoomTrace(const float from[3],const float to[3],void *user)
+{
+    playermove_t *pmove=user;
+    vec3_t a,b;
+    VectorCopy(from,a);VectorCopy(to,b);
+    pmtrace_t tr=PM_PlayerTraceExt(pmove,a,b,PM_STUDIO_IGNORE|PM_CUSTOM_IGNORE,
+        pmove->numphysent,pmove->physents,-1,S_HRTF_OccIgnore);
+    room_traces++;
+    return tr.startsolid || tr.allsolid ? 0.0f : tr.fraction;
+}
+
+static void S_HRTF_RoomUpdate(void)
+{
+    playermove_t *pmove=clgame.pmove;
+    const double now=host.realtime;
+    const qboolean enabled=active && s_hrtf_room.value>0.0f &&
+        CL_IsInGame() && !cl.paused && cls.key_dest!=key_menu && !cl.background &&
+        cl.local.waterlevel<=2 && cl.worldmodel && pmove && pmove->numphysent>0 &&
+        pmove->physents[0].model==cl.worldmodel;
+    if(!enabled)
+    {
+        if(room_active) SX_DiagResetTail();
+        if(room_active || room_probed) S_HRTF_RoomClear();
+        return;
+    }
+    vec3_t move;
+    VectorSubtract(snd.origin,room_listener,move);
+    const double age=now-room_last_probe;
+    qboolean updated=false;
+    if(!room_probed || age<0 || age>=.125 || (age>=.06 && VectorLength(move)>=48))
+    {
+        sa_room_profile_t profile;
+        int old_hull=pmove->usehull;
+        pmove->usehull=2;occ_ignore_ent=0;
+        int valid=SA_ROOM_Estimate(snd.origin,S_HRTF_RoomTrace,pmove,&profile);
+        pmove->usehull=old_hull;
+        room_probed=true;room_last_probe=now;
+        room_probes++;
+        VectorCopy(snd.origin,room_listener);
+        if(valid)
+        {
+            room_profile=profile;
+            room_last_valid=now;
+            updated=true;
+        }
+    }
+    if(!room_profile.valid || now<room_last_valid || now-room_last_valid>.5)
+    {
+        if(room_active) SX_DiagResetTail();
+        room_active=false;
+        return; /* no valid room: keep the user's legacy DSP setting */
+    }
+    if(!room_active)
+    {
+        /* Avoid a stale original DSP tail on A/B switches. Does not alter
+         * room_type or room_off; the legacy DSP remains available. */
+        SX_DiagResetTail();
+        room_active=true;
+    }
+    if(updated || !room_fdn.initialized || room_mix_last!=s_hrtf_room_db.value ||
+        room_decay_last!=s_hrtf_room_decay.value)
+    {
+        room_mix_last=s_hrtf_room_db.value;room_decay_last=s_hrtf_room_decay.value;
+        SA_ROOM_SetProfile(&room_fdn,&room_profile,room_mix_last,room_decay_last);
+    }
+}
+
+qboolean S_HRTF_RoomActive(void)
+{
+    return room_active;
+}
+
+static void S_HRTF_RoomInfo(void)
+{
+    if(!room_active)
+    {
+        Con_Printf("Room: %s (legacy DSP setting retained)\n",s_hrtf_room.value<=0.0f?"off":"waiting for valid 3D geometry");
+        return;
+    }
+    Con_Printf("Room: diffuse late field; %d/%d hits, %.0f%% enclosure, mean hit %.1f m\n",
+        room_profile.hits,room_profile.rays,100.0f*room_profile.enclosure,room_profile.mean_m);
+    Con_Printf("  Probe spans X/Y/Z %.1f/%.1f/%.1f m (range capped); RT60 L/M/H %.2f/%.2f/%.2f s\n",
+        room_profile.span_m[0],room_profile.span_m[1],room_profile.span_m[2],
+        bound(.15f,room_profile.rt60[0]*bound(.5f,s_hrtf_room_decay.value,2.0f),5.0f),
+        bound(.15f,room_profile.rt60[1]*bound(.5f,s_hrtf_room_decay.value,2.0f),5.0f),
+        bound(.15f,room_profile.rt60[2]*bound(.5f,s_hrtf_room_decay.value,2.0f),5.0f));
+    Con_Printf("  Late mix %.1f dB, room strength %.2f, %u probes, %u traces, %u blocks; legacy DSP bypassed\n",
+        s_hrtf_room_db.value,room_profile.wet,room_probes,room_traces,room_blocks);
+}
+
 void S_HRTF_Update(void)
 {
     /* Called outside the DMA painting lock. No SDK allocation in the mixer. */
@@ -501,6 +637,7 @@ void S_HRTF_Update(void)
         !clgame.soundFuncs.pfnS_Spatialize && !clgame.soundFuncs.pfnS_PaintChannels;
     if(!wanted)
     {
+        if(room_active) SX_DiagResetTail();
         if(active) S_HRTF_Clear();
         active = false;
         occ_geometry = ref_geometry = false;
@@ -528,6 +665,7 @@ void S_HRTF_Update(void)
     S_HRTF_OccUpdate();
     S_HRTF_DifUpdate();
     S_HRTF_RefUpdate();
+    S_HRTF_RoomUpdate();
 }
 
 qboolean S_HRTF_Active(void)
@@ -541,6 +679,7 @@ void S_HRTF_Info(void)
     Con_Printf("HRTF: %s, %u source blocks rendered\n",
         active ? "active" : (s_hrtf.value > 0.0f ? SA_Error() : "off"), rendered_blocks);
     Con_Printf("Edge blend: %s\n",s_hrtf_edge_blend.value>0.0f?"adaptive visibility and matched diffraction gain":"original five-ray visibility");
+    S_HRTF_RoomInfo();
     int tracked = 0, blocked = 0, indirect = 0;
     for(int i=0; i<MAX_CHANNELS; ++i)
     {
@@ -568,6 +707,7 @@ void S_HRTF_InfoSource(const channel_t *ch)
     if(i < 0 || i >= MAX_CHANNELS) return;
     const hrtf_voice_t *v = &voices[i];
     Con_Printf("  HRTF: %s\n", active && v->live ? "rendering" : "not rendering");
+    S_HRTF_RoomInfo();
     if(v->occ_valid && occ_geometry)
     {
         Con_Printf("  Direct path %.0f%% clear; gain L/M/H %.3f/%.3f/%.3f (target %.3f/%.3f/%.3f)\n",
@@ -618,10 +758,13 @@ void S_HRTF_Shutdown(void)
     occ_geometry = dif_available = ref_geometry = ref_available = false;
     ref_traces = ref_probes = ref_blocks = 0;
     dif_traces = dif_probes = dif_blocks = 0;
+    room_traces = room_probes = room_blocks = 0;
 }
 
 static void S_HRTF_Add(portable_samplepair_t *dst)
 {
+    if(room_active && dst==room_dst && S_Diag_Only() && s_hrtf_room_wet_only.value>0.0f)
+        return; /* only isolated diagnostics may solo the late field */
     for(int n=0; n<SA_FRAME; ++n)
     {
         /* Reject NaNs and bound pathological peaks before integer conversion.
@@ -676,6 +819,7 @@ static void S_HRTF_DifRender(int i, portable_samplepair_t *dst, const portable_s
         SA_OCC_ApplyComplementary(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
     else
         SA_OCC_ApplyResponse(f,mono,SA_FRAME,s_hrtf_response.value>=2.0f);
+    S_HRTF_RoomSend(dst,mono,.75f);
     SA_Apply(MAX_CHANNELS+i,v->dif_direction,mono,left,right);
     if(dst) S_HRTF_Add(dst);
     dif_blocks++;
@@ -726,6 +870,7 @@ static void S_HRTF_RefRender(int i,portable_samplepair_t *dst,const portable_sam
         else VectorCopy(v->direction,r->direction);
         SA_REF_Read(h,&r->delay,mono,SA_FRAME);
         SA_OCC_Apply(&r->filter,mono,SA_FRAME);
+        S_HRTF_RoomSend(dst,mono,.25f);
         SA_Apply(SA_REF_EFFECT_BASE+idx,r->direction,mono,left,right);
         if(dst) S_HRTF_Add(dst);
         ref_blocks++;
@@ -740,6 +885,8 @@ static void S_HRTF_RefRender(int i,portable_samplepair_t *dst,const portable_sam
 
 void S_HRTF_BeginBlock(portable_samplepair_t *dst)
 {
+    room_dst=dst;
+    if(room_active) memset(room_send,0,sizeof(room_send));
     for(int i=0; i<MAX_CHANNELS; ++i)
     {
         hrtf_voice_t *v = &voices[i];
@@ -772,6 +919,19 @@ void S_HRTF_EndBlock(void)
     for(int i=0; i<MAX_CHANNELS; ++i)
         if(voices[i].live && !voices[i].seen)
             S_HRTF_ResetVoice(i);
+    if(room_active && room_fdn.initialized && room_dst)
+    {
+        /* No delay or processing on the dry bus. Continue with zero send
+         * to drain the tail after the originating channels finish. */
+        SA_ROOM_Apply(&room_fdn,room_send,room_left,room_right,SA_FRAME);
+        for(int n=0;n<SA_FRAME;n++)
+        {
+            room_dst[n].left+=(int)(bound(-4.0f,room_left[n],4.0f)*32768.0f);
+            room_dst[n].right+=(int)(bound(-4.0f,room_right[n],4.0f)*32768.0f);
+        }
+        room_blocks++;
+    }
+    room_dst=NULL;
 }
 
 qboolean S_HRTF_Direction(int i, const channel_t *ch, const wavdata_t *sc, float dir[3], int *gain)
@@ -804,6 +964,7 @@ void S_HRTF_Render(int i, portable_samplepair_t *dst, const portable_samplepair_
     for(int n=0; n<SA_FRAME; ++n)
         mono[n] = dry[n].left / 32768.0f;
     SA_OCC_ApplyResponse(&v->occlusion, mono, SA_FRAME, s_hrtf_response.value>=2.0f);
+    S_HRTF_RoomSend(dst,mono,1.0f);
     SA_Apply(i, dir, mono, left, right);
     S_HRTF_Add(dst);
     VectorCopy(dir, v->direction);
